@@ -84,6 +84,11 @@ struct Teensy41State {
     IMXRTADCState adc[2];
     IMXRTUSBState usb;
     IMXRTUSDHCState usdhc;
+    MemoryRegion mpu;
+    uint32_t mpu_rnr, mpu_rasr[16];
+    bool mpu_guards;
+    IMXRTDMAState dma;
+    IMXRTSAIState sai1;
 
     MemoryRegion dwt;
     uint32_t dwt_ctrl;
@@ -101,6 +106,10 @@ static const uint8_t serial_lpuart[8] = { 6, 4, 2, 3, 8, 1, 7, 5 };
 #define IRQ_LPUART1     20
 #define IRQ_GPIO1_LOW   80
 #define IRQ_USDHC1      110
+#define IRQ_DMA_CH0     0
+#define IRQ_SAI1        56
+#define DMAMUX_SAI1_RX   19
+#define DMAMUX_SAI1_TX   20
 #define IRQ_USB1        113
 #define IRQ_PIT         122
 #define IRQ_GPIO6789    157
@@ -267,6 +276,92 @@ static void teensy41_cpu_reset(void *opaque)
     env->thumb = true;
 }
 
+/*
+ * MPU regions smaller than a page force QEMU to treat the whole page as a
+ * special case: code in it is retranslated one instruction at a time on
+ * every execution and data accesses never use the fast path. The Teensy
+ * core programs two such regions, 32-byte no-access traps for NULL
+ * pointers and stack overflow, and the NULL trap shares a page with the
+ * start of the firmware's RAM code. Unless mpu-guards=on, those regions
+ * are left disabled; the guest still reads back what it wrote.
+ */
+#define MPU_BASE        0xe000ed98
+#define MPU_SIZE        0x28
+#define NVIC_MPU_RNR    0xd98
+#define MPU_RASR_ENABLE 1u
+#define MPU_SMALLEST    9       /* RASR.SIZE of a 1 KiB region */
+
+static MemoryRegion *teensy41_nvic_mr(Teensy41State *s)
+{
+    return sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->armv7m.nvic), 0);
+}
+
+static bool mpu_is_rasr(hwaddr addr)
+{
+    return addr >= 8 && (addr & 7) == 0;
+}
+
+static bool mpu_region_dropped(Teensy41State *s, uint32_t rasr)
+{
+    return !s->mpu_guards && (rasr & MPU_RASR_ENABLE) &&
+           extract32(rasr, 1, 5) < MPU_SMALLEST;
+}
+
+static MemTxResult mpu_read(void *opaque, hwaddr addr, uint64_t *data,
+                            unsigned size, MemTxAttrs attrs)
+{
+    Teensy41State *s = opaque;
+    MemTxResult r;
+
+    r = memory_region_dispatch_read(teensy41_nvic_mr(s), NVIC_MPU_RNR + addr,
+                                    data, MO_32, attrs);
+    if (r == MEMTX_OK && mpu_is_rasr(addr)) {
+        uint32_t shadow = s->mpu_rasr[s->mpu_rnr];
+
+        if (mpu_region_dropped(s, shadow)) {
+            *data = shadow;
+        }
+    }
+    return r;
+}
+
+static MemTxResult mpu_write(void *opaque, hwaddr addr, uint64_t data,
+                             unsigned size, MemTxAttrs attrs)
+{
+    Teensy41State *s = opaque;
+
+    if (addr == 0) {
+        s->mpu_rnr = data & 0xf;
+    } else if (mpu_is_rasr(addr)) {
+        s->mpu_rasr[s->mpu_rnr] = data;
+        if (mpu_region_dropped(s, data)) {
+            data &= ~MPU_RASR_ENABLE;
+        }
+    } else if (data & 0x10) {           /* RBAR.VALID selects the region */
+        s->mpu_rnr = data & 0xf;
+    }
+    return memory_region_dispatch_write(teensy41_nvic_mr(s),
+                                        NVIC_MPU_RNR + addr, data, MO_32,
+                                        attrs);
+}
+
+static const MemoryRegionOps mpu_ops = {
+    .read_with_attrs = mpu_read,
+    .write_with_attrs = mpu_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static bool teensy41_get_mpu_guards(Object *obj, Error **errp)
+{
+    return TEENSY41_MACHINE(obj)->mpu_guards;
+}
+
+static void teensy41_set_mpu_guards(Object *obj, bool value, Error **errp)
+{
+    TEENSY41_MACHINE(obj)->mpu_guards = value;
+}
+
 static void teensy41_create_soc(Teensy41State *s, DeviceState *armv7m)
 {
     Object *obj = OBJECT(s);
@@ -299,6 +394,26 @@ static void teensy41_create_soc(Teensy41State *s, DeviceState *armv7m)
     sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(armv7m, IRQ_PIT));
 
     /* Built-in microSD socket on uSDHC1; the card is -drive if=sd,... */
+    object_initialize_child(obj, "dma", &s->dma, TYPE_IMXRT_DMA);
+    sbd = SYS_BUS_DEVICE(&s->dma);
+    sysbus_realize(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, 0x400e8000);
+    sysbus_mmio_map(sbd, 1, 0x400ec000);
+    for (int i = 0; i < 16; i++) {
+        sysbus_connect_irq(sbd, i, qdev_get_gpio_in(armv7m, IRQ_DMA_CH0 + i));
+    }
+
+    object_initialize_child(obj, "sai1", &s->sai1, TYPE_IMXRT_SAI);
+    s->sai1.ccm = &s->ccm;
+    s->sai1.clk = IMXRT_CLK_SAI1;
+    s->sai1.dma = &s->dma;
+    s->sai1.tx_source = DMAMUX_SAI1_TX;
+    s->sai1.rx_source = DMAMUX_SAI1_RX;
+    sbd = SYS_BUS_DEVICE(&s->sai1);
+    sysbus_realize(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, 0x40384000);
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(armv7m, IRQ_SAI1));
+
     object_initialize_child(obj, "usdhc1", &s->usdhc, TYPE_IMXRT_USDHC);
     sbd = SYS_BUS_DEVICE(&s->usdhc);
     sysbus_realize(sbd, &error_fatal);
@@ -315,6 +430,10 @@ static void teensy41_create_soc(Teensy41State *s, DeviceState *armv7m)
                                &error_fatal);
     }
 
+    if (MACHINE(s)->audiodev) {
+        qdev_prop_set_string(DEVICE(&s->usb), "audiodev",
+                             MACHINE(s)->audiodev);
+    }
     sbd = SYS_BUS_DEVICE(&s->usb);
     sysbus_realize(sbd, &error_fatal);
     sysbus_mmio_map(sbd, 0, 0x402e0000);
@@ -441,6 +560,11 @@ static void teensy41_init(MachineState *machine)
     memory_region_add_subregion_overlap(&s->armv7m.container, DWT_BASE,
                                         &s->dwt, 1);
 
+    memory_region_init_io(&s->mpu, OBJECT(machine), &mpu_ops, s,
+                          "armv7m.mpu-filter", MPU_SIZE);
+    memory_region_add_subregion_overlap(&s->armv7m.container, MPU_BASE,
+                                        &s->mpu, 1);
+
     teensy41_create_soc(s, armv7m);
 
     teensy41_load_firmware(machine->kernel_filename);
@@ -461,6 +585,8 @@ static void teensy41_instance_init(Object *obj)
                               "chardev1");
     object_property_add_alias(obj, "usb-serial2", OBJECT(&s->usb),
                               "chardev2");
+    object_property_add_alias(obj, "usb-midi", OBJECT(&s->usb),
+                              "midi-chardev");
 }
 
 static void teensy41_class_init(ObjectClass *oc, const void *data)
@@ -476,6 +602,11 @@ static void teensy41_class_init(ObjectClass *oc, const void *data)
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-m7");
     mc->valid_cpu_types = valid_cpu_types;
     mc->ignore_memory_transaction_failures = false;
+    machine_add_audiodev_property(mc);
+    object_class_property_add_bool(oc, "mpu-guards", teensy41_get_mpu_guards,
+                                   teensy41_set_mpu_guards);
+    object_class_property_set_description(oc, "mpu-guards",
+        "Honour MPU regions smaller than 1 KiB (accurate but much slower)");
 }
 
 static const TypeInfo teensy41_info = {

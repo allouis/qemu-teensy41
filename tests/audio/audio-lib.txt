@@ -1,0 +1,9 @@
+output_i2s.cpp
+output_i2s.h
+synth_sine.cpp
+synth_sine.h
+data_waveforms.c
+memcpy_audio.h
+utility/imxrt_hw.cpp
+utility/imxrt_hw.h
+utility/dspinst.h

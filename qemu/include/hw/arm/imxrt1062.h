@@ -10,6 +10,7 @@
 #include "hw/core/ptimer.h"
 #include "chardev/char-fe.h"
 #include "hw/sd/sd.h"
+#include "qemu/audio.h"
 #include "qom/object.h"
 
 /* Clock controller: CCM, CCM_ANALOG/PMU/XTALOSC/TEMPMON page, DCDC */
@@ -28,6 +29,7 @@ typedef enum {
     IMXRT_CLK_CPU,      /* AHB / core clock */
     IMXRT_CLK_IPG,
     IMXRT_CLK_PERCLK,   /* PIT and GPT */
+    IMXRT_CLK_SAI1,     /* SAI1 master clock; 0 if its source is not modelled */
 } IMXRTClock;
 
 uint32_t imxrt_ccm_get_hz(IMXRTCCMState *s, IMXRTClock clk);
@@ -128,6 +130,56 @@ struct IMXRTFlexSPIState {
     uint8_t data[4096];
 };
 
+/* eDMA controller with its DMAMUX */
+#define TYPE_IMXRT_DMA "imxrt-dma"
+OBJECT_DECLARE_SIMPLE_TYPE(IMXRTDMAState, IMXRT_DMA)
+
+#define IMXRT_DMA_CHANNELS  32
+
+typedef struct IMXRTDMATcd {
+    uint32_t saddr, nbytes, slast, daddr, dlastsga;
+    uint16_t soff, attr, doff, citer, csr, biter;
+} IMXRTDMATcd;
+
+struct IMXRTDMAState {
+    SysBusDevice parent_obj;
+    MemoryRegion mr, mux_mr;
+    qemu_irq irq[16];           /* channels n and n + 16 share a line */
+    uint32_t cr, erq, eei, intr, err;
+    uint8_t dchpri[IMXRT_DMA_CHANNELS];
+    uint32_t mux[IMXRT_DMA_CHANNELS];
+    IMXRTDMATcd tcd[IMXRT_DMA_CHANNELS];
+};
+
+/*
+ * A peripheral asks for up to @count minor loops on the channel routed
+ * to DMAMUX source @source. Returns the number that ran.
+ */
+uint32_t imxrt_dma_request(IMXRTDMAState *s, int source, uint32_t count);
+
+/* SAI (I2S) audio interface */
+#define TYPE_IMXRT_SAI "imxrt-sai"
+OBJECT_DECLARE_SIMPLE_TYPE(IMXRTSAIState, IMXRT_SAI)
+
+struct IMXRTSAIState {
+    SysBusDevice parent_obj;
+    MemoryRegion mr;
+    qemu_irq irq;
+    IMXRTCCMState *ccm;
+    IMXRTClock clk;
+    IMXRTDMAState *dma;
+    int tx_source, rx_source;
+    AudioBackend *audio_be;
+    SWVoiceOut *voice;
+    QEMUTimer *timer;
+    uint32_t regs[0x100 / 4];
+    bool ticking;
+    uint32_t rate, frames, word;
+    int64_t epoch_ns;
+    uint8_t out[16384];
+    uint32_t out_rd, out_len;
+};
+
 /* uSDHC SD host controller */
 #define TYPE_IMXRT_USDHC "imxrt-usdhc"
 OBJECT_DECLARE_SIMPLE_TYPE(IMXRTUSDHCState, IMXRT_USDHC)
@@ -174,6 +226,37 @@ typedef struct IMXRTUSBSerial {
     IMXRTUSBEndpoint in, out;
 } IMXRTUSBSerial;
 
+typedef struct IMXRTUSBRequest {
+    uint8_t type, request;
+    uint16_t value, index, length;
+    uint8_t data[8];
+    bool echo;                  /* send back the previous request's reply */
+} IMXRTUSBRequest;
+
+/* A raw MIDI byte stream carried over a USB MIDI streaming interface */
+typedef struct IMXRTUSBMidi {
+    struct IMXRTUSBState *usb;
+    CharFrontend chr;
+    IMXRTUSBEndpoint in, out;
+    uint8_t msg[3];             /* message being assembled for the device */
+    uint8_t msg_len, msg_want, status;
+} IMXRTUSBMidi;
+
+/* Audio streaming from the device to the host's speakers */
+typedef struct IMXRTUSBAudio {
+    AudioBackend *be;
+    SWVoiceOut *voice;
+    struct audsettings as;
+    IMXRTUSBEndpoint in;
+    uint8_t iface, alt, interval;
+    bool streaming;
+    QEMUTimer *timer;
+    int64_t next_ns;
+    uint8_t ring[32768];
+    uint32_t ring_rd, ring_len;
+    uint64_t ticks, packets, bytes, missed, dropped;
+} IMXRTUSBAudio;
+
 typedef struct IMXRTUSBHost {
     bool attached, configured;
     bool debug;                 /* log enumeration progress */
@@ -190,8 +273,14 @@ typedef struct IMXRTUSBHost {
     uint8_t cfg_desc[1024];
     uint32_t cfg_len;
 
+    IMXRTUSBRequest reqs[16];   /* class requests to send once configured */
+    int num_reqs;
+    uint8_t reply[8];           /* data returned by the latest of them */
+
     IMXRTUSBSerial serial[IMXRT_USB_SERIALS];
     int num_serial;
+    IMXRTUSBMidi midi;
+    IMXRTUSBAudio audio;
 } IMXRTUSBHost;
 
 struct IMXRTUSBState {
@@ -201,7 +290,7 @@ struct IMXRTUSBState {
     uint32_t regs[0x200 / 4];
     uint32_t phy[0x100 / 4];
     uint32_t td_done[IMXRT_USB_EPS][2]; /* progress in the current dTD */
-    QEMUTimer *gpt[2];
+    QEMUTimer *gpt[2], *sof_timer;
     IMXRTUSBHost host;
 };
 

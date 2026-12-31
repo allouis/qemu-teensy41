@@ -18,6 +18,7 @@
 #define CCM_CBCDR       0x14
 #define CCM_CBCMR       0x18
 #define CCM_CSCMR1      0x1c
+#define CCM_CS1CDR      0x28
 #define CCM_CDHIPR      0x48
 
 /* CCM_ANALOG / PMU / XTALOSC / TEMPMON offsets */
@@ -26,6 +27,9 @@
 #define AN_PLL_USB2     0x020
 #define AN_PLL_SYS      0x030
 #define AN_PLL_AUDIO    0x070
+#define AN_PLL_AUDIO_NUM    0x080
+#define AN_PLL_AUDIO_DENOM  0x090
+#define AN_MISC2        0x170
 #define AN_PLL_VIDEO    0x0a0
 #define AN_PLL_ENET     0x0e0
 #define AN_PFD_480      0x0f0
@@ -45,6 +49,24 @@ static uint32_t pfd_hz(uint64_t pll_hz, uint32_t pfd_reg, int n)
     uint32_t frac = extract32(pfd_reg, n * 8, 6);
 
     return frac ? pll_hz * 18 / frac : pll_hz;
+}
+
+static uint64_t audio_pll_hz(IMXRTCCMState *s)
+{
+    static const uint8_t post_div[4] = { 4, 2, 1, 1 };
+    uint32_t pll = s->analog[AN_PLL_AUDIO / 4];
+    uint32_t misc2 = s->analog[AN_MISC2 / 4];
+    uint32_t denom = s->analog[AN_PLL_AUDIO_DENOM / 4];
+    uint64_t hz = (uint64_t)OSC_HZ * extract32(pll, 0, 7);
+
+    if (denom) {
+        hz += (uint64_t)OSC_HZ * s->analog[AN_PLL_AUDIO_NUM / 4] / denom;
+    }
+    hz /= post_div[extract32(pll, 19, 2)];
+    if (misc2 & (1 << 15)) {            /* AUDIO_DIV_LSB */
+        hz /= (misc2 & (1 << 23)) ? 4 : 2;
+    }
+    return hz;
 }
 
 uint32_t imxrt_ccm_get_hz(IMXRTCCMState *s, IMXRTClock clk)
@@ -97,6 +119,23 @@ uint32_t imxrt_ccm_get_hz(IMXRTCCMState *s, IMXRTClock clk)
     case IMXRT_CLK_PERCLK:
         return ((cscmr1 & (1 << 6)) ? OSC_HZ : ipg) /
                (extract32(cscmr1, 0, 6) + 1);
+    case IMXRT_CLK_SAI1: {
+        uint32_t cs1cdr = s->ccm[CCM_CS1CDR / 4];
+        uint64_t src;
+
+        switch (extract32(cscmr1, 10, 2)) {
+        case 0:
+            src = pfd_hz(480000000, s->analog[AN_PFD_480 / 4], 2);
+            break;
+        case 2:
+            src = audio_pll_hz(s);
+            break;
+        default:
+            return 0;
+        }
+        return src / (extract32(cs1cdr, 6, 3) + 1) /
+               (extract32(cs1cdr, 0, 6) + 1);
+    }
     }
     return ahb;
 }

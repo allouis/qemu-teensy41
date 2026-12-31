@@ -50,6 +50,8 @@
 #define USBSTS_UI           (1u << 0)
 #define USBSTS_PCI          (1u << 2)
 #define USBSTS_URI          (1u << 6)
+#define USBSTS_SRI          (1u << 7)
+#define MICROFRAME_NS       125000
 #define USBSTS_TI0          (1u << 24)
 #define USBSTS_W1C          0x030d01ff
 
@@ -268,6 +270,8 @@ void imxrt_usb_send_setup(IMXRTUSBState *s, const uint8_t *setup)
     usb_raise(s, USBSTS_UI);
 }
 
+static void usb_sof_update(IMXRTUSBState *s);
+
 void imxrt_usb_bus_reset(IMXRTUSBState *s)
 {
     REG(s, R_DEVICEADDR) = 0;
@@ -275,6 +279,7 @@ void imxrt_usb_bus_reset(IMXRTUSBState *s)
     REG(s, R_PORTSC1) |= PORTSC_CCS | PORTSC_PE | PORTSC_HSP |
                          PORTSC_PSPD_HIGH;
     usb_raise(s, USBSTS_URI | USBSTS_PCI);
+    usb_sof_update(s);
 }
 
 static void usb_gpt_arm(IMXRTUSBState *s, int n)
@@ -298,6 +303,31 @@ static void usb_gpt_expire(IMXRTUSBState *s, int n)
         *ctrl &= ~GPT_RUN;
     }
     usb_raise(s, USBSTS_TI0 << n);
+}
+
+/*
+ * Start-of-frame interrupts, one per high-speed microframe. The timer only
+ * runs while the guest has the interrupt enabled on a connected port.
+ */
+static void usb_sof_update(IMXRTUSBState *s)
+{
+    bool want = (REG(s, R_USBINTR) & USBSTS_SRI) &&
+                (REG(s, R_PORTSC1) & PORTSC_PE);
+
+    if (!want) {
+        timer_del(s->sof_timer);
+    } else if (!timer_pending(s->sof_timer)) {
+        timer_mod(s->sof_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + MICROFRAME_NS);
+    }
+}
+
+static void usb_sof_expire(void *opaque)
+{
+    IMXRTUSBState *s = opaque;
+
+    usb_raise(s, USBSTS_SRI);
+    usb_sof_update(s);
 }
 
 static void usb_gpt0_expire(void *opaque)
@@ -327,6 +357,7 @@ static void usb_controller_reset(IMXRTUSBState *s)
     REG(s, R_ENDPTCTRL0) = 0x00800080;
     timer_del(s->gpt[0]);
     timer_del(s->gpt[1]);
+    timer_del(s->sof_timer);
     imxrt_usb_host_reset(s);
     usb_update_irq(s);
 }
@@ -363,6 +394,7 @@ static void usb_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
             if (!(val & USBCMD_RS)) {
                 REG(s, R_PORTSC1) &= ~(PORTSC_CCS | PORTSC_PE);
             }
+            usb_sof_update(s);
             imxrt_usb_host_run_stop(s, val & USBCMD_RS);
         }
         break;
@@ -373,6 +405,7 @@ static void usb_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
     case R_USBINTR:
         REG(s, R_USBINTR) = val;
         usb_update_irq(s);
+        usb_sof_update(s);
         break;
     case R_GPTIMER0CTRL:
     case R_GPTIMER1CTRL:
@@ -479,6 +512,7 @@ static void imxrt_usb_realize(DeviceState *dev, Error **errp)
 
     s->gpt[0] = timer_new_ns(QEMU_CLOCK_VIRTUAL, usb_gpt0_expire, s);
     s->gpt[1] = timer_new_ns(QEMU_CLOCK_VIRTUAL, usb_gpt1_expire, s);
+    s->sof_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, usb_sof_expire, s);
     imxrt_usb_host_realize(s);
 }
 
@@ -501,6 +535,8 @@ static const Property imxrt_usb_properties[] = {
     DEFINE_PROP_CHR("chardev", IMXRTUSBState, host.serial[0].chr),
     DEFINE_PROP_CHR("chardev1", IMXRTUSBState, host.serial[1].chr),
     DEFINE_PROP_CHR("chardev2", IMXRTUSBState, host.serial[2].chr),
+    DEFINE_PROP_CHR("midi-chardev", IMXRTUSBState, host.midi.chr),
+    DEFINE_AUDIO_PROPERTIES(IMXRTUSBState, host.audio.be),
     DEFINE_PROP_BOOL("debug", IMXRTUSBState, host.debug, false),
 };
 
