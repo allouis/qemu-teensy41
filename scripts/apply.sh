@@ -28,6 +28,7 @@ config TEENSY41
     select OR_IRQ
     select LED
     select PTIMER
+    select SD
 KCONFIG
 fi
 

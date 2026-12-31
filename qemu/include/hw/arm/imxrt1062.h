@@ -9,6 +9,7 @@
 #include "hw/core/sysbus.h"
 #include "hw/core/ptimer.h"
 #include "chardev/char-fe.h"
+#include "hw/sd/sd.h"
 #include "qom/object.h"
 
 /* Clock controller: CCM, CCM_ANALOG/PMU/XTALOSC/TEMPMON page, DCDC */
@@ -125,6 +126,26 @@ struct IMXRTFlexSPIState {
     bool writing;
     uint32_t data_len, data_want, rx_len;
     uint8_t data[4096];
+};
+
+/* uSDHC SD host controller */
+#define TYPE_IMXRT_USDHC "imxrt-usdhc"
+OBJECT_DECLARE_SIMPLE_TYPE(IMXRTUSDHCState, IMXRT_USDHC)
+
+struct IMXRTUSDHCState {
+    SysBusDevice parent_obj;
+    MemoryRegion mr;
+    qemu_irq irq;
+    SDBus sdbus;
+    QEMUTimer *data_timer;
+    uint32_t regs[0x100 / 4];   /* registers with no behaviour */
+    uint32_t dsaddr, blkattr, cmdarg, xfertyp, cmdrsp[4];
+    uint32_t proctl, sysctl, irqstat, irqstaten, irqsigen, wml, mix_ctrl;
+    uint32_t deferred_irqstat;
+    int xfer;                   /* programmed I/O transfer in progress */
+    bool paused, counted;
+    uint32_t blocks_left, fifo_pos;
+    uint8_t fifo[4096];
 };
 
 /*

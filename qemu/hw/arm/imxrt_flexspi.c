@@ -250,7 +250,8 @@ static const MemoryRegionOps flexspi_ops = {
     .read = flexspi_read,
     .write = flexspi_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
 static void imxrt_flexspi_reset(DeviceState *dev)

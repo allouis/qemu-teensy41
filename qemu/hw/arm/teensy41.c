@@ -23,6 +23,9 @@
 #include "hw/arm/boot.h"
 #include "hw/arm/imxrt1062.h"
 #include "hw/misc/led.h"
+#include "hw/sd/sd.h"
+#include "system/blockdev.h"
+#include "system/block-backend.h"
 #include "qemu/timer.h"
 #include "system/address-spaces.h"
 #include "system/reset.h"
@@ -80,6 +83,7 @@ struct Teensy41State {
     IMXRTFlexSPIState flexspi[2];
     IMXRTADCState adc[2];
     IMXRTUSBState usb;
+    IMXRTUSDHCState usdhc;
 
     MemoryRegion dwt;
     uint32_t dwt_ctrl;
@@ -96,6 +100,7 @@ static const uint8_t serial_lpuart[8] = { 6, 4, 2, 3, 8, 1, 7, 5 };
 
 #define IRQ_LPUART1     20
 #define IRQ_GPIO1_LOW   80
+#define IRQ_USDHC1      110
 #define IRQ_USB1        113
 #define IRQ_PIT         122
 #define IRQ_GPIO6789    157
@@ -179,7 +184,9 @@ static const MemoryRegionOps regbank_ops = {
     .read = regbank_read,
     .write = regbank_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    /* LDRD/STRD arrive as one 8-byte access; let the core split them. */
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
 static void regbank_init(RegBank *b, Object *owner, MemoryRegion *sysmem,
@@ -264,7 +271,8 @@ static void teensy41_create_soc(Teensy41State *s, DeviceState *armv7m)
 {
     Object *obj = OBJECT(s);
     SysBusDevice *sbd;
-    DeviceState *led;
+    DeviceState *led, *card;
+    DriveInfo *di;
 
     object_initialize_child(obj, "ccm", &s->ccm, TYPE_IMXRT_CCM);
     sbd = SYS_BUS_DEVICE(&s->ccm);
@@ -289,6 +297,23 @@ static void teensy41_create_soc(Teensy41State *s, DeviceState *armv7m)
     sysbus_realize(sbd, &error_fatal);
     sysbus_mmio_map(sbd, 0, 0x40084000);
     sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(armv7m, IRQ_PIT));
+
+    /* Built-in microSD socket on uSDHC1; the card is -drive if=sd,... */
+    object_initialize_child(obj, "usdhc1", &s->usdhc, TYPE_IMXRT_USDHC);
+    sbd = SYS_BUS_DEVICE(&s->usdhc);
+    sysbus_realize(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, 0x402c0000);
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(armv7m, IRQ_USDHC1));
+    di = drive_get(IF_SD, 0, 0);
+    if (di) {
+        card = qdev_new(TYPE_SD_CARD);
+        qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(di),
+                                &error_fatal);
+        qdev_realize_and_unref(card,
+                               qdev_get_child_bus(DEVICE(&s->usdhc),
+                                                  "sd-bus"),
+                               &error_fatal);
+    }
 
     sbd = SYS_BUS_DEVICE(&s->usb);
     sysbus_realize(sbd, &error_fatal);

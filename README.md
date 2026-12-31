@@ -27,7 +27,7 @@ to `main()` and run them with correct timing.
 | OCOTP fuses, SNVS real-time clock, ADC | minimal |
 | USB device controller, with a built-in host | done: enumeration, CDC serial |
 | USB audio and MIDI functions | not yet |
-| SD card (uSDHC) | not yet |
+| SD card (uSDHC1): PIO, simple DMA, block-gap streaming | done |
 | GPT, QuadTimer, FlexPWM, SAI, DMA, I2C, SPI, CAN, Ethernet | not yet |
 
 Registers without a model read back what was written; the first access to
@@ -53,6 +53,9 @@ USB serial port (`Serial`) goes to a character device:
 
     -chardev socket,id=usb0,path=/tmp/teensy.sock,server=on,wait=off \
     -machine teensy41,usb-serial=usb0
+
+The microSD socket takes a raw card image: `-drive if=sd,format=raw,file=sd.img`
+(the size must be a power of two).
 
 `-global imxrt-usb.debug=on` together with `-D logfile` logs enumeration.
 Add `-trace 'led_*'` to watch the LED and `-d unimp,guest_errors` to see
