@@ -1,0 +1,19 @@
+diff --git a/accel/tcg/translator.c b/accel/tcg/translator.c
+index 2083f42..6422035 100644
+--- a/accel/tcg/translator.c
++++ b/accel/tcg/translator.c
+@@ -432,7 +432,13 @@ static void record_save(DisasContextBase *db, vaddr pc,
+         offset = pc - db->pc_first;
+     } else {
+         int first_page_end_offset = -(db->pc_first | TARGET_PAGE_MASK);
+-        assert(db->pc_second_page != -1);
++        /*
++         * When the first page is not directly readable, translator_ld
++         * bails out before noting the second page, so do that here.
++         */
++        if (db->pc_second_page == -1) {
++            db->pc_second_page = pc & TARGET_PAGE_MASK;
++        }
+         assert((pc & TARGET_PAGE_MASK) == db->pc_second_page);
+         offset = pc - db->pc_second_page + first_page_end_offset;
+     }
