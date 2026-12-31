@@ -25,7 +25,8 @@ to `main()` and run them with correct timing.
 | PIT (`IntervalTimer`) | done |
 | FlexSPI flash program and erase (EEPROM emulation) | done, not persistent |
 | OCOTP fuses, SNVS real-time clock, ADC | minimal |
-| USB device controller | not yet |
+| USB device controller, with a built-in host | done: enumeration, CDC serial |
+| USB audio and MIDI functions | not yet |
 | SD card (uSDHC) | not yet |
 | GPT, QuadTimer, FlexPWM, SAI, DMA, I2C, SPI, CAN, Ethernet | not yet |
 
@@ -45,6 +46,15 @@ glib, pixman).
         -display none -serial stdio
 
 `-serial` options attach to `Serial1`, `Serial2`, ... in Arduino order.
+
+The USB port has no real bus behind it. A built-in host enumerates whatever
+USB device the firmware implements and bridges the functions it knows. The
+USB serial port (`Serial`) goes to a character device:
+
+    -chardev socket,id=usb0,path=/tmp/teensy.sock,server=on,wait=off \
+    -machine teensy41,usb-serial=usb0
+
+`-global imxrt-usb.debug=on` together with `-D logfile` logs enumeration.
 Add `-trace 'led_*'` to watch the LED and `-d unimp,guest_errors` to see
 accesses to hardware that is not modelled.
 

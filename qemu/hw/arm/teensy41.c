@@ -79,6 +79,7 @@ struct Teensy41State {
     IMXRTSNVSState snvs;
     IMXRTFlexSPIState flexspi[2];
     IMXRTADCState adc[2];
+    IMXRTUSBState usb;
 
     MemoryRegion dwt;
     uint32_t dwt_ctrl;
@@ -95,6 +96,7 @@ static const uint8_t serial_lpuart[8] = { 6, 4, 2, 3, 8, 1, 7, 5 };
 
 #define IRQ_LPUART1     20
 #define IRQ_GPIO1_LOW   80
+#define IRQ_USB1        113
 #define IRQ_PIT         122
 #define IRQ_GPIO6789    157
 
@@ -288,6 +290,12 @@ static void teensy41_create_soc(Teensy41State *s, DeviceState *armv7m)
     sysbus_mmio_map(sbd, 0, 0x40084000);
     sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(armv7m, IRQ_PIT));
 
+    sbd = SYS_BUS_DEVICE(&s->usb);
+    sysbus_realize(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, 0x402e0000);
+    sysbus_mmio_map(sbd, 1, 0x400d9000);
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(armv7m, IRQ_USB1));
+
     for (int i = 0; i < 2; i++) {
         g_autofree char *name = g_strdup_printf("adc%d", i + 1);
 
@@ -414,6 +422,22 @@ static void teensy41_init(MachineState *machine)
     qemu_register_reset(teensy41_cpu_reset, s);
 }
 
+static void teensy41_instance_init(Object *obj)
+{
+    Teensy41State *s = TEENSY41_MACHINE(obj);
+
+    /*
+     * Created here rather than in init so that its backends can be chosen
+     * with machine options, e.g. -machine teensy41,usb-serial=<chardev id>
+     */
+    object_initialize_child(obj, "usb-otg1", &s->usb, TYPE_IMXRT_USB);
+    object_property_add_alias(obj, "usb-serial", OBJECT(&s->usb), "chardev");
+    object_property_add_alias(obj, "usb-serial1", OBJECT(&s->usb),
+                              "chardev1");
+    object_property_add_alias(obj, "usb-serial2", OBJECT(&s->usb),
+                              "chardev2");
+}
+
 static void teensy41_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -433,6 +457,7 @@ static const TypeInfo teensy41_info = {
     .name = TYPE_TEENSY41_MACHINE,
     .parent = TYPE_MACHINE,
     .instance_size = sizeof(Teensy41State),
+    .instance_init = teensy41_instance_init,
     .class_init = teensy41_class_init,
 };
 

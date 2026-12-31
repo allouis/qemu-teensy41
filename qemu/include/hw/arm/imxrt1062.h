@@ -127,4 +127,78 @@ struct IMXRTFlexSPIState {
     uint8_t data[4096];
 };
 
+/*
+ * USB OTG controller in device mode, with its PHY.
+ *
+ * The controller side follows the hardware's queue head / transfer
+ * descriptor interface. There is no bus: a built-in host (imxrt_usb_host.c)
+ * enumerates the guest's device and connects its functions to backends.
+ */
+#define TYPE_IMXRT_USB "imxrt-usb"
+OBJECT_DECLARE_SIMPLE_TYPE(IMXRTUSBState, IMXRT_USB)
+
+#define IMXRT_USB_EPS       8
+#define IMXRT_USB_SERIALS   3
+#define IMXRT_USB_MAX_PKT   1024
+
+typedef struct IMXRTUSBEndpoint {
+    uint8_t addr;               /* bEndpointAddress, 0 if unused */
+    uint16_t max_packet;
+} IMXRTUSBEndpoint;
+
+typedef struct IMXRTUSBSerial {
+    struct IMXRTUSBState *usb;
+    CharFrontend chr;
+    uint8_t comm_iface;
+    IMXRTUSBEndpoint in, out;
+} IMXRTUSBSerial;
+
+typedef struct IMXRTUSBHost {
+    bool attached, configured;
+    bool debug;                 /* log enumeration progress */
+    QEMUTimer *attach_timer, *work_timer;
+
+    /* control transfer in progress on endpoint 0 */
+    int ctrl_state;
+    uint8_t setup[8];
+    uint8_t ctrl_buf[1024];
+    uint32_t ctrl_len, ctrl_done;
+
+    int enum_step, enum_sub;
+    uint8_t dev_desc[18];
+    uint8_t cfg_desc[1024];
+    uint32_t cfg_len;
+
+    IMXRTUSBSerial serial[IMXRT_USB_SERIALS];
+    int num_serial;
+} IMXRTUSBHost;
+
+struct IMXRTUSBState {
+    SysBusDevice parent_obj;
+    MemoryRegion mr, phy_mr;
+    qemu_irq irq;
+    uint32_t regs[0x200 / 4];
+    uint32_t phy[0x100 / 4];
+    uint32_t td_done[IMXRT_USB_EPS][2]; /* progress in the current dTD */
+    QEMUTimer *gpt[2];
+    IMXRTUSBHost host;
+};
+
+/* Controller services used by the host side */
+bool imxrt_usb_ep_primed(IMXRTUSBState *s, int ep, bool in);
+void imxrt_usb_bus_reset(IMXRTUSBState *s);
+void imxrt_usb_send_setup(IMXRTUSBState *s, const uint8_t *setup);
+/* Move one packet; returns its length, or -1 if the endpoint would NAK. */
+int imxrt_usb_packet_in(IMXRTUSBState *s, int ep, uint8_t *buf, int size);
+int imxrt_usb_packet_out(IMXRTUSBState *s, int ep, const uint8_t *buf,
+                         int len);
+
+/* Host side hooks called by the controller */
+void imxrt_usb_host_init(IMXRTUSBState *s);
+void imxrt_usb_host_realize(IMXRTUSBState *s);
+void imxrt_usb_host_reset(IMXRTUSBState *s);
+void imxrt_usb_host_run_stop(IMXRTUSBState *s, bool run);
+void imxrt_usb_host_kick(IMXRTUSBState *s);
+void imxrt_usb_host_stalled(IMXRTUSBState *s);
+
 #endif
