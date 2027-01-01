@@ -123,9 +123,36 @@ static const uint8_t serial_lpuart[8] = { 6, 4, 2, 3, 8, 1, 7, 5 };
 #define DWT_CTRL        0x0
 #define DWT_CYCCNT      0x4
 
+#ifdef __EMSCRIPTEN__
+/*
+ * Reading a clock means a call out to JavaScript, and firmware can read the
+ * cycle counter hundreds of thousands of times a second. The main loop
+ * publishes the time it last saw; that is at most a few tens of microseconds
+ * old, which is good enough here.
+ */
+extern int64_t qemu_emscripten_now;
+
+static int64_t dwt_clock_ns(void)
+{
+    static int64_t offset, last;
+    int64_t now;
+
+    if (!offset) {
+        offset = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - get_clock();
+    }
+    now = qemu_emscripten_now + offset;
+    if (now < last) {
+        now = last;
+    }
+    return last = now;
+}
+#else
+#define dwt_clock_ns()  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
+#endif
+
 static uint32_t dwt_cycles(Teensy41State *s)
 {
-    return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+    return muldiv64(dwt_clock_ns(),
                     imxrt_ccm_get_hz(&s->ccm, IMXRT_CLK_CPU),
                     NANOSECONDS_PER_SECOND);
 }
@@ -568,6 +595,8 @@ static void teensy41_init(MachineState *machine)
 
     memory_region_init_io(&s->dwt, OBJECT(machine), &dwt_ops, s,
                           "armv7m.dwt", 0x1000);
+    /* The cycle counter is read very often and only needs the clock. */
+    memory_region_enable_lockless_io(&s->dwt);
     memory_region_add_subregion_overlap(&s->armv7m.container, DWT_BASE,
                                         &s->dwt, 1);
 

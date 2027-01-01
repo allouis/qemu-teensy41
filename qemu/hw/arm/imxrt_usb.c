@@ -317,8 +317,10 @@ static void usb_sof_update(IMXRTUSBState *s)
     if (!want) {
         timer_del(s->sof_timer);
     } else if (!timer_pending(s->sof_timer)) {
+        /* Microframes sit on a fixed grid, shared with the host's polls. */
         timer_mod(s->sof_timer,
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + MICROFRAME_NS);
+                  (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / MICROFRAME_NS + 1) *
+                  MICROFRAME_NS);
     }
 }
 

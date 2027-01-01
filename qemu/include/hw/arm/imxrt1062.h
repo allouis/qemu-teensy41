@@ -260,7 +260,7 @@ typedef struct IMXRTUSBAudio {
 typedef struct IMXRTUSBHost {
     bool attached, configured;
     bool debug;                 /* log enumeration progress */
-    QEMUTimer *attach_timer, *work_timer;
+    QEMUTimer *attach_timer, *work_timer, *web_timer;
 
     /* control transfer in progress on endpoint 0 */
     int ctrl_state;

@@ -23,7 +23,6 @@
 
 #define ATTACH_DELAY_NS     (100 * SCALE_MS)
 #define ENUM_DELAY_NS       (20 * SCALE_MS)
-#define WORK_DELAY_NS       (20 * SCALE_US)
 #define EP0_MAX_PACKET      64
 
 enum { CTRL_IDLE, CTRL_DATA_IN, CTRL_DATA_OUT, CTRL_STATUS_IN,
@@ -64,8 +63,16 @@ static void host_enum_next(IMXRTUSBState *s, bool ok);
 
 static void host_schedule(IMXRTUSBState *s)
 {
-    timer_mod(s->host.work_timer,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + WORK_DELAY_NS);
+    /*
+     * A host talks to a high-speed device once a microframe. Keeping to
+     * that grid also means the tokens, the start-of-frame and the audio
+     * poll are all served in one pass of the main loop.
+     */
+    if (!timer_pending(s->host.work_timer)) {
+        timer_mod(s->host.work_timer,
+                  (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / MICROFRAME_NS + 1) *
+                  MICROFRAME_NS);
+    }
 }
 
 /* ---- control transfers on endpoint 0 --------------------------------- */
@@ -158,6 +165,51 @@ void imxrt_usb_host_stalled(IMXRTUSBState *s)
     }
 }
 
+/* ---- browser bridge ---------------------------------------------------- */
+
+/*
+ * A WebAssembly build has no sockets or sound card to attach to. Instead the
+ * first USB serial port and the audio stream are exposed to the page through
+ * single-producer, single-consumer rings in the (shared) wasm memory: the
+ * page gets their addresses from imxrt_web_ring() and then reads and writes
+ * them directly, from its main thread or an audio worklet.
+ */
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+
+#define WEB_RING_SIZE   (1u << 18)      /* power of two */
+
+typedef struct WebRing {
+    uint32_t wr;                /* free-running, written by the producer */
+    uint32_t rd;                /* free-running, written by the consumer */
+    uint32_t rate;              /* audio only: sample rate, 0 when idle */
+    uint32_t channels;          /* audio only: 16-bit signed LE channels */
+    uint8_t data[WEB_RING_SIZE];
+} WebRing;
+
+/* 0: serial device to page, 1: serial page to device, 2: audio to page */
+static WebRing web_ring[3];
+
+void *imxrt_web_ring(int which);
+EMSCRIPTEN_KEEPALIVE void *imxrt_web_ring(int which)
+{
+    return which >= 0 && which < 3 ? &web_ring[which] : NULL;
+}
+
+static void web_put(WebRing *r, const uint8_t *buf, uint32_t len)
+{
+    uint32_t wr = r->wr;
+
+    if (len > WEB_RING_SIZE - (wr - qatomic_read(&r->rd))) {
+        return;                 /* the page is not reading: drop */
+    }
+    for (uint32_t i = 0; i < len; i++) {
+        r->data[(wr + i) & (WEB_RING_SIZE - 1)] = buf[i];
+    }
+    qatomic_set(&r->wr, wr + len);
+}
+#endif
+
 /* ---- CDC ACM serial ports -------------------------------------------- */
 
 static int serial_can_receive(void *opaque)
@@ -189,10 +241,40 @@ static void serial_work(IMXRTUSBState *s, IMXRTUSBSerial *ser)
                                     sizeof(buf))) >= 0) {
         if (n) {
             qemu_chr_fe_write_all(&ser->chr, buf, n);
+#ifdef __EMSCRIPTEN__
+            if (ser == &s->host.serial[0]) {
+                web_put(&web_ring[0], buf, n);
+            }
+#endif
         }
     }
     qemu_chr_fe_accept_input(&ser->chr);
 }
+
+#ifdef __EMSCRIPTEN__
+static void web_serial_poll(void *opaque)
+{
+    IMXRTUSBState *s = opaque;
+    IMXRTUSBSerial *ser = &s->host.serial[0];
+    WebRing *r = &web_ring[1];
+    uint8_t buf[IMXRT_USB_MAX_PKT];
+    int max;
+
+    while (r->rd != qatomic_read(&r->wr) &&
+           (max = serial_can_receive(ser)) > 0) {
+        uint32_t n = MIN((uint32_t)max, qatomic_read(&r->wr) - r->rd);
+
+        n = MIN(n, sizeof(buf));
+        for (uint32_t i = 0; i < n; i++) {
+            buf[i] = r->data[(r->rd + i) & (WEB_RING_SIZE - 1)];
+        }
+        qatomic_set(&r->rd, r->rd + n);
+        serial_receive(ser, buf, n);
+    }
+    timer_mod(s->host.web_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2 * SCALE_MS);
+}
+#endif
 
 /* ---- MIDI streaming --------------------------------------------------- */
 
@@ -342,6 +424,11 @@ static void audio_push(IMXRTUSBAudio *a, const uint8_t *buf, uint32_t len)
 {
     a->packets++;
     a->bytes += len;
+#ifdef __EMSCRIPTEN__
+    web_ring[2].rate = a->as.freq;
+    web_ring[2].channels = a->as.nchannels;
+    web_put(&web_ring[2], buf, len);
+#endif
     if (!a->voice) {
         return;
     }
@@ -384,7 +471,8 @@ static void audio_tick(void *opaque)
     }
     a->next_ns += period;
     if (a->next_ns < now - 20 * period) {
-        a->next_ns = now;               /* fell far behind: resynchronise */
+        /* fell far behind: resynchronise, on the microframe grid */
+        a->next_ns = (now / MICROFRAME_NS + 1) * MICROFRAME_NS;
     }
     timer_mod(a->timer, a->next_ns);
 }
@@ -403,7 +491,9 @@ static void audio_start(IMXRTUSBState *s)
     }
     a->ring_rd = a->ring_len = 0;
     a->streaming = true;
-    a->next_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    /* Tokens go out at microframe boundaries, as start-of-frames do. */
+    a->next_ns = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / MICROFRAME_NS + 1) *
+                 MICROFRAME_NS;
     timer_mod(a->timer, a->next_ns);
 }
 
@@ -725,6 +815,10 @@ void imxrt_usb_host_realize(IMXRTUSBState *s)
     h->attach_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, host_attach, s);
     h->work_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, host_work, s);
     h->audio.timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, audio_tick, s);
+#ifdef __EMSCRIPTEN__
+    h->web_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, web_serial_poll, s);
+    timer_mod(h->web_timer, 0);
+#endif
     qemu_chr_fe_set_handlers(&h->midi.chr, midi_can_receive, midi_receive,
                              NULL, NULL, &h->midi, NULL, true);
     for (int i = 0; i < IMXRT_USB_SERIALS; i++) {

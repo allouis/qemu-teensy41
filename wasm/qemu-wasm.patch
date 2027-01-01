@@ -1,0 +1,247 @@
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index c938eb9..cd2cf98 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -1040,6 +1040,14 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+ 
+             cpu_loop_exec_tb(cpu, tb, pc, &last_tb, &tb_exit);
+ 
++            /*
++             * A block may raise an exception by setting exception_index
++             * and returning normally, which avoids a (slow) longjmp.
++             */
++            if (unlikely(cpu->exception_index >= 0)) {
++                break;
++            }
++
+             /* Try to align the host and virtual clocks
+                if the guest is in advance */
+             align_clocks(sc, cpu);
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index e8fa70a..6ea8f11 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "sysemu/cpu-timers.h"
+ #include "qemu/main-loop.h"
+ #include "hw/core/tcg-cpu-ops.h"
+ #include "exec/exec-all.h"
+@@ -1335,7 +1336,11 @@ io_prepare(hwaddr *out_offset, CPUState *cpu, hwaddr xlat,
+     section = iotlb_to_section(cpu, xlat, attrs);
+     mr_offset = (xlat & TARGET_PAGE_MASK) + addr;
+     cpu->mem_io_pc = retaddr;
+-    if (!cpu->neg.can_do_io) {
++    /*
++     * Ending the block at each device access is only required for
++     * deterministic timing; it costs a longjmp, which is slow here.
++     */
++    if (!cpu->neg.can_do_io && icount_enabled()) {
+         cpu_io_recompile(cpu, retaddr);
+     }
+ 
+@@ -2030,6 +2035,10 @@ static uint64_t do_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
+     section = io_prepare(&mr_offset, cpu, full->xlat_section, attrs, addr, ra);
+     mr = section->mr;
+ 
++    if (mr->lockless_io) {
++        return int_ld_mmio_beN(cpu, full, ret_be, addr, size, mmu_idx,
++                               type, ra, mr, mr_offset);
++    }
+     qemu_mutex_lock_iothread();
+     ret = int_ld_mmio_beN(cpu, full, ret_be, addr, size, mmu_idx,
+                           type, ra, mr, mr_offset);
+diff --git a/fpu/softfloat.c b/fpu/softfloat.c
+index 027a8e5..03714dc 100644
+--- a/fpu/softfloat.c
++++ b/fpu/softfloat.c
+@@ -2307,7 +2307,16 @@ float32_muladd(float32 xa, float32 xb, float32 xc, int flags, float_status *s)
+             uc.h = -uc.h;
+         }
+ 
++#ifdef EMSCRIPTEN
++        /*
++         * WebAssembly has no fused multiply-add and the library one is slow.
++         * The product of two floats is exact in a double; only the final
++         * rounding can differ from a true fused result, and only rarely.
++         */
++        ur.h = (float)((double)ua.h * ub.h + uc.h);
++#else
+         ur.h = fmaf(ua.h, ub.h, uc.h);
++#endif
+ 
+         if (unlikely(f32_is_inf(ur))) {
+             float_raise(float_flag_overflow, s);
+@@ -4281,6 +4290,16 @@ static bfloat16 bfloat16_minmax(bfloat16 a, bfloat16 b,
+ 
+ static float32 float32_minmax(float32 a, float32 b, float_status *s, int flags)
+ {
++#ifdef EMSCRIPTEN
++    /* Ordinary numbers of different value need none of the special cases. */
++    if (!(flags & minmax_ismag)) {
++        union_float32 ua = { .s = a }, ub = { .s = b };
++
++        if (f32_is_zon2(ua, ub) && ua.h != ub.h) {
++            return ((ua.h < ub.h) == !!(flags & minmax_ismin)) ? a : b;
++        }
++    }
++#endif
+     FloatParts64 pa, pb, *pr;
+ 
+     float32_unpack_canonical(&pa, a, s);
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 3ada335..d06b4e3 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -679,3 +679,13 @@ config ARMSSE
+     select UNIMP
+     select SSE_COUNTER
+     select SSE_TIMER
++
++config TEENSY41
++    bool
++    default y
++    depends on TCG && ARM
++    select ARM_V7M
++    select OR_IRQ
++    select LED
++    select PTIMER
++    select SD
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index 68245d3..dd9f9db 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -72,3 +72,4 @@ system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2835_peripherals.c'))
+ system_ss.add(when: 'CONFIG_TOSA', if_true: files('tosa.c'))
+ 
+ hw_arch += {'arm': arm_ss}
++arm_ss.add(when: 'CONFIG_TEENSY41', if_true: files('imxrt_ccm.c','imxrt_dma.c','imxrt_flexspi.c','imxrt_gpio.c','imxrt_lpuart.c','imxrt_misc.c','imxrt_pit.c','imxrt_sai.c','imxrt_usb.c','imxrt_usb_host.c','imxrt_usdhc.c','teensy41.c'))
+diff --git a/include/exec/memory.h b/include/exec/memory.h
+index 831f7c9..f421bce 100644
+--- a/include/exec/memory.h
++++ b/include/exec/memory.h
+@@ -795,6 +795,7 @@ struct MemoryRegion {
+     bool nonvolatile;
+     bool rom_device;
+     bool flush_coalesced_mmio;
++    bool lockless_io;   /* accessed from a vCPU without the global lock */
+     bool unmergeable;
+     uint8_t dirty_log_mask;
+     bool is_iommu;
+@@ -3142,6 +3143,11 @@ bool ram_block_discard_is_disabled(void);
+  */
+ bool ram_block_discard_is_required(void);
+ 
++static inline void memory_region_enable_lockless_io(MemoryRegion *mr)
++{
++    mr->lockless_io = true;
++}
++
+ #endif
+ 
+ #endif
+diff --git a/system/cpus.c b/system/cpus.c
+index a444a74..b2d92fa 100644
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -502,6 +502,18 @@ void qemu_mutex_lock_iothread_impl(const char *file, int line)
+     QemuMutexLockFunc bql_lock = qatomic_read(&qemu_bql_mutex_lock_func);
+ 
+     g_assert(!qemu_mutex_iothread_locked());
++#ifdef EMSCRIPTEN
++    /*
++     * Sleeping on a contended lock and being woken again is slow in a
++     * browser, and the lock is usually held only briefly: spin first.
++     */
++    for (int i = 0; i < 20000; i++) {
++        if (qemu_mutex_trylock(&qemu_global_mutex) == 0) {
++            set_iothread_locked(true);
++            return;
++        }
++    }
++#endif
+     bql_lock(&qemu_global_mutex, file, line);
+     set_iothread_locked(true);
+ }
+diff --git a/target/arm/tcg/translate.c b/target/arm/tcg/translate.c
+index b366017..a505928 100644
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -832,7 +832,14 @@ static inline void gen_bx_excret_final_code(DisasContext *s)
+      * this instruction (compare SWI, HVC, SMC handling).
+      */
+     gen_ss_advance(s);
+-    gen_exception_internal(EXCP_EXCEPTION_EXIT);
++    /*
++     * Raise EXCP_EXCEPTION_EXIT by returning to the execution loop with
++     * exception_index set, rather than with a helper that longjmps.
++     */
++    tcg_gen_st_i32(tcg_constant_i32(EXCP_EXCEPTION_EXIT), tcg_env,
++                   offsetof(ArchCPU, parent_obj.exception_index) -
++                   offsetof(ArchCPU, env));
++    tcg_gen_exit_tb(NULL, 0);
+ }
+ 
+ static inline void gen_bxns(DisasContext *s, int rm)
+diff --git a/util/event_notifier-posix.c b/util/event_notifier-posix.c
+index 76420c5..360167a 100644
+--- a/util/event_notifier-posix.c
++++ b/util/event_notifier-posix.c
+@@ -109,6 +109,18 @@ int event_notifier_set(EventNotifier *e)
+     if (!e->initialized) {
+         return -1;
+     }
++#ifdef EMSCRIPTEN
++    /*
++     * Nothing polls descriptors here and a write would be proxied to the
++     * page's main thread. Cut the main loop's timed wait short instead.
++     */
++    {
++        extern int qemu_emscripten_kick;
++        qatomic_set(&qemu_emscripten_kick, 1);
++        (void)value; (void)ret;
++        return 0;
++    }
++#endif
+ 
+     do {
+         ret = write(e->wfd, &value, sizeof(value));
+diff --git a/util/qemu-timer.c b/util/qemu-timer.c
+index 6a0de33..f034bff 100644
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -332,8 +332,32 @@ int qemu_timeout_ns_to_ms(int64_t ns)
+ /* qemu implementation of g_poll which uses a nanosecond timeout but is
+  * otherwise identical to g_poll
+  */
++#ifdef EMSCRIPTEN
++int qemu_emscripten_kick;
++/* Host clock as last seen by the main loop: a cheap, slightly stale clock. */
++int64_t qemu_emscripten_now;
++#endif
++
+ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
+ {
++#ifdef EMSCRIPTEN
++    /*
++     * There are no pollable descriptors in a browser, poll() is proxied to
++     * the page's main thread and sleeping is only good to a millisecond or
++     * so, while guest timers need far better. Only timers matter here, so
++     * wait for the deadline precisely: sleep while it is far, then spin.
++     */
++    int64_t now = get_clock();
++    int64_t end = now + (timeout < 0 || timeout > 1000000 ? 1000000 : timeout);
++
++    while ((now = get_clock()) < end) {
++        qemu_emscripten_now = now;
++        if (qatomic_xchg(&qemu_emscripten_kick, 0)) {
++            break;              /* an event notifier was set */
++        }
++    }
++    return 0;
++#endif
+ #ifdef CONFIG_PPOLL
+     if (timeout < 0) {
+         return ppoll((struct pollfd *)fds, nfds, NULL, NULL);
