@@ -536,6 +536,17 @@ static void teensy41_init(MachineState *machine)
     memory_region_add_subregion(sysmem, FLASH_BASE, &s->flash);
     /* Erased NOR flash reads as all ones. */
     memset(memory_region_get_ram_ptr(&s->flash), 0xff, FLASH_SIZE);
+    /*
+     * The top of the flash is not erased on a real board: it is write
+     * protected and holds the factory recovery program, whose last sector
+     * starts with a FlexSPI configuration block. Programs can tell a board
+     * with blank top flash from a factory one, so put the block's tag there.
+     */
+    {
+        static const uint8_t fcfb[8] = { 'F', 'C', 'F', 'B', 0, 0, 1, 'V' };
+        memcpy((uint8_t *)memory_region_get_ram_ptr(&s->flash) +
+               FLASH_SIZE - 4 * KiB, fcfb, sizeof(fcfb));
+    }
 
     regbank_init(&s->aips, OBJECT(machine), sysmem, "imxrt.aips",
                  AIPS_BASE, AIPS_SIZE);

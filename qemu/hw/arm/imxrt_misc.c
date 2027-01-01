@@ -73,8 +73,8 @@ static void imxrt_ocotp_reset(DeviceState *dev)
     s->regs[OCOTP_CFG1 / 4] = s->serial;
     /* Temperature calibration: 1500 counts at 25 C, 1200 counts at 85 C */
     s->regs[OCOTP_ANA1 / 4] = (1500u << 20) | (1200u << 8) | 85;
-    /* PJRC's MAC prefix; the low three bytes are the serial number. */
-    s->regs[OCOTP_MAC0 / 4] = 0xc1000000 | (s->serial & 0x00ffffff);
+    /* PJRC's MAC prefix is 04:E9:E5; the low three bytes are the serial. */
+    s->regs[OCOTP_MAC0 / 4] = 0xe5000000 | (s->serial & 0x00ffffff);
     s->regs[OCOTP_MAC1 / 4] = 0x000004e9;
 }
 
