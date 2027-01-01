@@ -164,7 +164,7 @@ static uint64_t sai_read(void *opaque, hwaddr addr, unsigned size)
     switch (addr & ~3) {
     case R_TCSR:
         if (val & CSR_ENABLE) {
-            val |= CSR_FRF | CSR_FWF;       /* FIFO always has room */
+            val |= CSR_FRF;                 /* FIFO always has room */
         }
         break;
     case R_RCSR:
