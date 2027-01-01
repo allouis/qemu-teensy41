@@ -44,6 +44,13 @@ glib, pixman).
 
 ## Run
 
+The quick way, with sound on the host's speakers, the USB serial port on a
+Unix socket and an optional microSD image (created blank if missing):
+
+    scripts/run.sh [-s /tmp/teensy.sock] firmware.hex [sd.img]
+
+Or by hand:
+
     build/qemu/build/qemu-system-arm -M teensy41 -kernel firmware.hex \
         -display none -serial stdio
 
