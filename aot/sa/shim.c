@@ -7,6 +7,11 @@
 #include <errno.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <signal.h>
+#ifndef MSG_NOSIGNAL          /* macOS: the signal is ignored instead, see below */
+#define MSG_NOSIGNAL 0
+#define SA_IGNORE_SIGPIPE 1
+#endif
 #include <pthread.h>
 
 int qshim_log;
@@ -307,6 +312,9 @@ void qemu_chr_fe_set_handlers(CharFrontend *c, IOCanReadHandler *can_read, IORea
 }
 bool qshim_chr_listen(CharFrontend *c, const char *path)
 {
+#ifdef SA_IGNORE_SIGPIPE
+    signal(SIGPIPE, SIG_IGN);
+#endif
     struct sockaddr_un sa = { .sun_family = AF_UNIX };
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     strncpy(sa.sun_path, path, sizeof(sa.sun_path) - 1);

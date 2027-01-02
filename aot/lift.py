@@ -804,7 +804,7 @@ def main():
         o.write('static const AotRange %s_rg[] = {%s};\n' % (name, ', '.join('{0x%xu, %d}' % r for r in rg)))
         text = '\n'.join(l for _, ls in body for l in ls)
         toks = set(re.findall(r'\b(?:r\d+|s\d+|fn|fz|fc|fv|fpnzcv)\b', text))
-        gr = sorted(int(t[1:]) for t in toks if t[0] == 'r'); sr = sorted(int(t[1:]) for t in toks if t[0] == 's')
+        gr = sorted(int(t[1:]) for t in toks if t[0] == 'r'); sr = sorted(int(t[1:]) for t in toks if t[0] == 's' and int(t[1:]) < 32)   # 's32' is a type in comments, not a register
         fl = [t for t in ('fn', 'fz', 'fc', 'fv') if t in toks]; FL = {'fn': 'NF', 'fz': 'ZF', 'fc': 'CF', 'fv': 'VF'}
         ent = ['uint32_t r%d = env->regs[%d];' % (k, k) for k in gr] + ['uint32_t s%d = AOT_S(env, %d);' % (k, k) for k in sr] + \
               ['uint32_t %s = env->%s;' % (t, FL[t]) for t in fl] + (['uint32_t fpnzcv = AOT_FPNZCV_GET(env);'] if 'fpnzcv' in toks else [])
