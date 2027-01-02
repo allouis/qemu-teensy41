@@ -24,4 +24,12 @@ void sa_embed_run(void);                                /* returns after sa_embe
 void sa_embed_stop(void);
 int sa_embed_serial_in(const uint8_t *data, int len);   /* bytes for the firmware; returns how many were queued */
 
+/*
+ * Trim the speed of the firmware's clock (1.0 = the host's clock). A host
+ * that plays the audio can use this to lock the firmware to the sound
+ * card, so that samples are produced exactly as fast as they are played.
+ * Call it from a callback, i.e. on the firmware's thread.
+ */
+void sa_embed_set_clock_rate(double rate);
+
 #endif

@@ -238,6 +238,7 @@ static int boot(const char *fw, const char *serial, const char *sd, const SaEmbe
 int sa_embed_init(const SaEmbed *cfg) { return boot(cfg->firmware, NULL, cfg->sdcard, cfg); }
 void sa_embed_run(void) { if (!setjmp(stop_jmp)) sa_run(&cpu); }
 void sa_embed_stop(void) { stop_requested = 1; }
+void sa_embed_set_clock_rate(double rate) { qshim_clock_set_rate(rate); }
 int sa_embed_serial_in(const uint8_t *data, int len) { return qshim_chr_feed(&b.usb.host.serial[0].chr, data, len); }
 
 /* the command-line program; see main.c */

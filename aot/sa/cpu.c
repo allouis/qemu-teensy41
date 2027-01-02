@@ -131,7 +131,7 @@ void aot_wfi(CPUARMState *env)
         aot_service(env);
         for (int n = 2; n < NEXC; n++) if (nv.pending[n] && nv.enabled[n]) return;
         now = now_ns(); until = MIN(next_deadline, MIN(next_poll, now + 1000000));
-        if (until > now) { struct timespec ts = { 0, until - now }; nanosleep(&ts, NULL); }
+        if (until > now) { struct timespec ts = { 0, until - now }; nanosleep(&ts, NULL); qshim_clock_slept(); }
     }
 }
 

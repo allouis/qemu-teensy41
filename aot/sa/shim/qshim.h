@@ -212,6 +212,8 @@ void timer_del(QEMUTimer *t);
 static inline bool timer_pending(QEMUTimer *t) { return t->pending; }
 /* run expired timers; returns the next deadline or INT64_MAX */
 int64_t qshim_run_timers(void);
+void qshim_clock_slept(void);
+void qshim_clock_set_rate(double rate);   /* 1.0 = host speed; call on the guest's thread */
 extern int64_t qshim_deadline;
 
 /* periodic down counter */

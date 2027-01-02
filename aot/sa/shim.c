@@ -161,14 +161,55 @@ MemTxResult address_space_write(AddressSpace *as, hwaddr addr, MemTxAttrs attrs,
 /* ---- timers: a list sorted by expiry */
 static QEMUTimer *timers;
 int64_t qshim_deadline = INT64_MAX;
+/*
+ * Guest time follows the host's monotonic clock, at a rate that can be
+ * trimmed (qshim_clock_set_rate) so that the guest can be locked to another
+ * clock, such as a sound card's.
+ */
+static int64_t clk_host_base, clk_virt_base;
+static double clk_rate = 1.0;
+static int clk_slow = 1;
+static int64_t host_mono(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+/*
+ * Guest time must not jump. If this thread was held up (descheduled, or
+ * blocked in a file write), the time it missed is left out of guest time
+ * rather than delivered in one lump: a lump makes every timer fire at once,
+ * and the guest's audio path, which expects its clocks to tick in step,
+ * drops or pads samples. The guest simply runs a little behind the host
+ * instead, and whoever plays the audio absorbs that in its buffer.
+ */
+#define CLK_MAX_STEP_NS 2000000
+static int64_t clk_last_host;
+static int64_t virt_now(void)
+{
+    int64_t now = host_mono();
+    if (!clk_host_base) {
+        clk_host_base = now; clk_virt_base = 1;
+        if (getenv("SA_TIMESCALE")) clk_slow = atoi(getenv("SA_TIMESCALE"));   /* n times slower, for testing */
+    } else if (now - clk_last_host > (int64_t)CLK_MAX_STEP_NS * clk_slow) {
+        clk_host_base += now - clk_last_host - (int64_t)CLK_MAX_STEP_NS * clk_slow;
+    }
+    clk_last_host = now;
+    return clk_virt_base + (int64_t)((double)(now - clk_host_base) * clk_rate);
+}
+/* after sleeping on purpose: that time did pass for the guest */
+void qshim_clock_slept(void) { clk_last_host = host_mono(); }
+void qshim_clock_set_rate(double rate)
+{
+    clk_virt_base = virt_now();              /* re-anchor so time stays continuous */
+    clk_host_base = host_mono();
+    clk_rate = rate;
+}
 int64_t qemu_clock_get_ns(QEMUClockType type)
 {
-    struct timespec ts; static int64_t t0; static int slow = 1;
-    int64_t now;
+    struct timespec ts;
     if (type == QEMU_CLOCK_HOST) { clock_gettime(CLOCK_REALTIME, &ts); return ts.tv_sec * 1000000000LL + ts.tv_nsec; }
-    clock_gettime(CLOCK_MONOTONIC, &ts); now = ts.tv_sec * 1000000000LL + ts.tv_nsec;
-    if (!t0) { t0 = now - 1; if (getenv("SA_TIMESCALE")) slow = atoi(getenv("SA_TIMESCALE")); }
-    return (now - t0) / slow;                 /* SA_TIMESCALE=n runs guest time n times slower, for testing */
+    return virt_now() / clk_slow;
 }
 QEMUTimer *timer_new_ns(QEMUClockType type, QEMUTimerCB *cb, void *opaque)
 {
@@ -217,7 +258,16 @@ static void pt_hit(void *opaque)
 {
     ptimer_state *s = opaque;
     s->count = s->limit;
-    if (s->oneshot || !s->limit) s->running = false; else pt_arm(s);
+    if (s->oneshot || !s->limit) {
+        s->running = false;
+    } else {
+        /* The next period starts when this one was due, not when the callback
+           got to run: otherwise every late callback would slow the timer down. */
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), due = s->t->expire;
+        if (now - due > 50 * 1000000) due = now;       /* hopelessly late: start afresh */
+        s->start = due;
+        timer_mod(s->t, due + pt_period(s, s->count));
+    }
     s->cb(s->opaque);
 }
 ptimer_state *ptimer_init(ptimer_cb cb, void *opaque, uint8_t policy)
