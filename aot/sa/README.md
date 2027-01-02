@@ -21,3 +21,10 @@ was translated.
 `SA_TIMESCALE=n` slows guest time n times, to test a build on a slow host.
 The generated C and any binary built from it are derived from the input
 firmware: do not publish them.
+
+## Embedding
+
+`sa_embed.h` runs the firmware inside another program: serial output and
+audio arrive through callbacks, serial input is queued from any thread.
+Link `firmware-lib.o` (built next to the `firmware` program) and leave out
+`main.o`.

@@ -8,6 +8,8 @@
 #include "hw/arm/imxrt1062.h"
 #include "sa.h"
 #include <signal.h>
+#include <setjmp.h>
+#include "sa_embed.h"
 
 #define ITCM_BASE 0x00000000u
 #define ROM_BASE 0x00200000u
@@ -94,7 +96,9 @@ void sa_unmapped_write(uint32_t a, uint32_t v, int size)
     if (!r) { qemu_log_mask(LOG_GUEST_ERROR, "write to unmapped address %08x\n", a); return; }
     *r = deposit32(*r, (a & 3) * 8, size * 8, v);
 }
-void sa_poll(void) { }
+static volatile int stop_requested;
+static jmp_buf stop_jmp;
+void sa_poll(void) { if (stop_requested) longjmp(stop_jmp, 1); }
 
 static void fast_irq(void *opaque, int n, int level)
 {
@@ -107,7 +111,7 @@ static void fast_irq(void *opaque, int n, int level)
 static void dev(void *child, const char *type) { object_initialize_child(NULL, type, child, type); }
 static void up(void *child, int n, hwaddr a) { sysbus_mmio_map(SYS_BUS_DEVICE(child), n, a); }
 
-static void create_soc(const char *serial_path, const char *sd_path)
+static void create_soc(const char *serial_path, const char *sd_path, const SaEmbed *emb)
 {
     SysBusDevice *sbd;
 
@@ -136,8 +140,13 @@ static void create_soc(const char *serial_path, const char *sd_path)
     sysbus_connect_irq(sbd, 0, sa_irq(IRQ_USDHC1));
 
     dev(&b.usb, TYPE_IMXRT_USB);
-    if (serial_path && !qshim_chr_listen(&b.usb.host.serial[0].chr, serial_path)) exit(1);
-    b.usb.host.audio.be = qshim_audio_backend();
+    if (emb) {
+        if (emb->serial_out) qshim_chr_attach(&b.usb.host.serial[0].chr, emb->serial_out, emb->user);
+        b.usb.host.audio.be = emb->audio_out ? qshim_audio_callback(emb->audio_out, emb->user) : NULL;
+    } else {
+        if (serial_path && !qshim_chr_listen(&b.usb.host.serial[0].chr, serial_path)) exit(1);
+        b.usb.host.audio.be = qshim_audio_backend();
+    }
     b.usb.host.debug = getenv("SA_USB_DEBUG") != NULL;
     sbd = SYS_BUS_DEVICE(&b.usb); sysbus_realize(sbd, NULL); up(&b.usb, 0, 0x402e0000); up(&b.usb, 1, 0x400d9000);
     sysbus_connect_irq(sbd, 0, sa_irq(IRQ_USB1));
@@ -205,18 +214,10 @@ static void report(int sig)
     exit(0);
 }
 
-int main(int argc, char **argv)
+/* load the firmware and bring the board up to the reset vector */
+static int boot(const char *fw, const char *serial, const char *sd, const SaEmbed *emb)
 {
-    const char *fw = NULL, *sd = NULL, *serial = NULL;
     uint32_t ivt[8];
-    for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--sd") && i + 1 < argc) sd = argv[++i];
-        else if (!strcmp(argv[i], "--serial") && i + 1 < argc) serial = argv[++i];
-        else if (!strcmp(argv[i], "--verbose")) qshim_log = 3;
-        else if (argv[i][0] != '-') fw = argv[i];
-        else { fprintf(stderr, "usage: %s firmware.hex [--sd image] [--serial socket-path] [--verbose]\n"
-                               "  SA_WAV=file or SA_AUDIO_FD=n selects where 44.1 kHz stereo audio goes\n", argv[0]); return 1; }
-    }
     if (!fw) { fprintf(stderr, "no firmware given\n"); return 1; }
     itcm = calloc(1, RAM_SIZE); dtcm = calloc(1, RAM_SIZE); ocram = calloc(1, RAM_SIZE);
     rom = calloc(1, 128 * KiB); flash = malloc(FLASH_SIZE);
@@ -227,11 +228,32 @@ int main(int argc, char **argv)
     memcpy(ivt, flash + IVT_OFFSET, sizeof ivt);
     if (ivt[0] != IVT_HEADER) { fprintf(stderr, "no Image Vector Table in the firmware\n"); return 1; }
     sa_cpu_init(&cpu, itcm, dtcm, ocram, flash);
-    create_soc(serial, sd);
-    signal(SIGINT, report); signal(SIGTERM, report);
+    create_soc(serial, sd, emb);
     cpu.regs[13] = OCRAM_BASE + 0x2000;
     cpu.regs[14] = 0xffffffffu;
     cpu.regs[15] = ivt[1] & ~1u;
+    return 0;
+}
+
+int sa_embed_init(const SaEmbed *cfg) { return boot(cfg->firmware, NULL, cfg->sdcard, cfg); }
+void sa_embed_run(void) { if (!setjmp(stop_jmp)) sa_run(&cpu); }
+void sa_embed_stop(void) { stop_requested = 1; }
+int sa_embed_serial_in(const uint8_t *data, int len) { return qshim_chr_feed(&b.usb.host.serial[0].chr, data, len); }
+
+/* the command-line program; see main.c */
+int sa_cli_main(int argc, char **argv)
+{
+    const char *fw = NULL, *sd = NULL, *serial = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--sd") && i + 1 < argc) sd = argv[++i];
+        else if (!strcmp(argv[i], "--serial") && i + 1 < argc) serial = argv[++i];
+        else if (!strcmp(argv[i], "--verbose")) qshim_log = 3;
+        else if (argv[i][0] != '-') fw = argv[i];
+        else { fprintf(stderr, "usage: %s firmware.hex [--sd image] [--serial socket-path] [--verbose]\n"
+                               "  SA_WAV=file or SA_AUDIO_FD=n selects where 44.1 kHz stereo audio goes\n", argv[0]); return 1; }
+    }
+    if (boot(fw, serial, sd, NULL)) return 1;
+    signal(SIGINT, report); signal(SIGTERM, report);
     sa_run(&cpu);
     return 0;
 }

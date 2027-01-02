@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <pthread.h>
 
 int qshim_log;
 Error *error_fatal, *error_abort;
@@ -257,9 +258,42 @@ bool qshim_chr_listen(CharFrontend *c, const char *path)
     c->listen_fd = fd + 1; c->fd = 0; c->next = chrs; chrs = c;
     return true;
 }
+/* input from another thread of the same program */
+struct QshimPipe { pthread_mutex_t lock; uint8_t buf[4096]; unsigned head, tail; };
+void qshim_chr_attach(CharFrontend *c, void (*out)(void *, const uint8_t *, int), void *user)
+{
+    c->out = out; c->out_user = user;
+    c->in = calloc(1, sizeof(*c->in)); pthread_mutex_init(&c->in->lock, NULL);
+    c->next = chrs; chrs = c;
+}
+int qshim_chr_feed(CharFrontend *c, const uint8_t *data, int len)
+{
+    struct QshimPipe *p = c->in;
+    int n = 0;
+    if (!p) return 0;
+    pthread_mutex_lock(&p->lock);
+    while (n < len && p->head - p->tail < sizeof p->buf) p->buf[p->head++ % sizeof p->buf] = data[n++];
+    pthread_mutex_unlock(&p->lock);
+    return n;
+}
+static void pipe_poll(CharFrontend *c)
+{
+    struct QshimPipe *p = c->in;
+    while (c->can_read && c->read) {
+        uint8_t tmp[256]; int room = c->can_read(c->opaque), n = 0;
+        if (room <= 0) break;
+        pthread_mutex_lock(&p->lock);
+        while (n < room && n < (int)sizeof tmp && p->tail != p->head) tmp[n++] = p->buf[p->tail++ % sizeof p->buf];
+        pthread_mutex_unlock(&p->lock);
+        if (!n) break;
+        c->read(c->opaque, tmp, n);
+    }
+}
+
 int qemu_chr_fe_write_all(CharFrontend *c, const uint8_t *buf, int len)
 {
     int done = 0, spins = 0;
+    if (c->out) { c->out(c->out_user, buf, len); return len; }
     if (!c->fd) return len;
     while (done < len) {
         ssize_t n = send(c->fd - 1, buf + done, len - done, MSG_NOSIGNAL);
@@ -273,6 +307,7 @@ void qemu_chr_fe_accept_input(CharFrontend *c) { }
 void qshim_chr_poll(void)
 {
     for (CharFrontend *c = chrs; c; c = c->next) {
+        if (c->in) { pipe_poll(c); continue; }
         if (!c->fd) {
             int fd = accept(c->listen_fd - 1, NULL, NULL);
             if (fd < 0) continue;
@@ -292,7 +327,7 @@ void qshim_chr_poll(void)
 
 /* ---- audio out: signed 16-bit PCM to a file descriptor or a WAV file */
 struct SWVoiceOut { audio_callback_fn *cb; void *opaque; struct audsettings as; bool active; };
-struct AudioBackend { int fd; bool wav; uint32_t bytes; };
+struct AudioBackend { int fd; bool wav; uint32_t bytes; void (*cb)(void *, const int16_t *, int); void *user; };
 static struct AudioBackend audio_be;
 static SWVoiceOut voices[4];
 static int nvoices;
@@ -319,6 +354,11 @@ AudioBackend *qshim_audio_backend(void)
     }
     return &audio_be;
 }
+AudioBackend *qshim_audio_callback(void (*cb)(void *, const int16_t *, int), void *user)
+{
+    audio_be.cb = cb; audio_be.user = user;
+    return &audio_be;
+}
 SWVoiceOut *audio_be_open_out(AudioBackend *be, SWVoiceOut *sw, const char *name, void *opaque,
                               audio_callback_fn *cb, const struct audsettings *as)
 {
@@ -329,7 +369,9 @@ SWVoiceOut *audio_be_open_out(AudioBackend *be, SWVoiceOut *sw, const char *name
 void audio_be_set_active_out(AudioBackend *be, SWVoiceOut *sw, bool on) { if (sw) sw->active = on; }
 size_t audio_be_write(AudioBackend *be, SWVoiceOut *sw, void *buf, size_t size)
 {
-    ssize_t n = write(be->fd, buf, size);
+    ssize_t n;
+    if (be->cb) { be->cb(be->user, buf, size / 4); return size; }
+    n = write(be->fd, buf, size);
     if (n < 0) return (errno == EAGAIN) ? 0 : size;   /* a broken sink must not stall the guest */
     be->bytes += n;
     return n;

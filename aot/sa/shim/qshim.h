@@ -240,6 +240,8 @@ typedef void IOReadHandler(void *opaque, const uint8_t *buf, int size);
 typedef void IOEventHandler(void *opaque, int event);
 typedef struct CharFrontend {
     int listen_fd, fd;
+    void (*out)(void *user, const uint8_t *data, int len); void *out_user;   /* in-process peer */
+    struct QshimPipe *in;
     IOCanReadHandler *can_read; IOReadHandler *read; void *opaque;
     struct CharFrontend *next;
 } CharFrontend;
@@ -250,6 +252,8 @@ void qemu_chr_fe_set_handlers(CharFrontend *c, IOCanReadHandler *can_read, IORea
 int qemu_chr_fe_write_all(CharFrontend *c, const uint8_t *buf, int len);
 void qemu_chr_fe_accept_input(CharFrontend *c);
 bool qshim_chr_listen(CharFrontend *c, const char *path);
+void qshim_chr_attach(CharFrontend *c, void (*out)(void *, const uint8_t *, int), void *user);
+int qshim_chr_feed(CharFrontend *c, const uint8_t *data, int len);      /* any thread */
 void qshim_chr_poll(void);
 
 /* ---- audio out */
@@ -264,6 +268,7 @@ size_t audio_be_write(AudioBackend *be, SWVoiceOut *sw, void *buf, size_t size);
 void audio_be_set_active_out(AudioBackend *be, SWVoiceOut *sw, bool on);
 void qshim_audio_poll(void);
 AudioBackend *qshim_audio_backend(void);
+AudioBackend *qshim_audio_callback(void (*cb)(void *, const int16_t *, int), void *user);
 
 /* ---- SD card */
 typedef struct SDRequest { uint8_t cmd; uint32_t arg; uint8_t crc; } SDRequest;
