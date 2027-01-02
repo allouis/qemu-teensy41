@@ -1,0 +1,50 @@
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 4497701..a62475d 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -46,6 +46,7 @@
+ #include "tb-context.h"
+ #include "tb-internal.h"
+ #include "internal-common.h"
++#include "accel/tcg/aot_hook.h"
+ #if !defined(CONFIG_USER_ONLY)
+ #include "accel/tcg/iommu.h"
+ #endif
+@@ -937,6 +938,8 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
+ #endif
+ }
+ 
++int (*tcg_aot_hook)(CPUState *cs);
++
+ /* main execution loop */
+ 
+ static int __attribute__((noinline))
+@@ -951,6 +954,15 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+ 
+         while (!cpu_handle_interrupt(cpu, &last_tb)) {
+             TranslationBlock *tb;
++            if (tcg_aot_hook) {
++                int r = tcg_aot_hook(cpu);
++                if (r) {
++                    last_tb = NULL;
++                    if (r == 1) {
++                        continue;
++                    }
++                }
++            }
+             TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
+             s.cflags = cpu->cflags_next_tb;
+ 
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index f3c1b0e..067e7c6 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -121,3 +121,8 @@ arm_common_ss.add(when: ['CONFIG_AXIADO_EVK', 'TARGET_AARCH64'], if_true: files(
+ arm_common_ss.add(files('boot.c'))
+ 
+ hw_common_arch += {'arm': arm_common_ss}
++arm_common_ss.add(when: 'CONFIG_TEENSY41', if_true: files('imxrt_ccm.c','imxrt_dma.c','imxrt_flexspi.c','imxrt_gpio.c','imxrt_lpuart.c','imxrt_misc.c','imxrt_pit.c','imxrt_sai.c','imxrt_usb.c','imxrt_usb_host.c','imxrt_usdhc.c','teensy41.c'))
++
++if fs.exists('aot/aot_table.c')
++  arm_common_ss.add(when: 'CONFIG_TEENSY41', if_true: files('aot/aot.c', 'aot/aot_table.c', 'aot/aot_gen_0.c', 'aot/aot_gen_1.c', 'aot/aot_gen_2.c', 'aot/aot_gen_3.c', 'aot/aot_gen_4.c', 'aot/aot_gen_5.c', 'aot/aot_gen_6.c', 'aot/aot_gen_7.c', 'aot/aot_gen_8.c', 'aot/aot_gen_9.c', 'aot/aot_gen_10.c', 'aot/aot_gen_11.c', 'aot/aot_gen_12.c', 'aot/aot_gen_13.c', 'aot/aot_gen_14.c', 'aot/aot_gen_15.c', 'aot/aot_gen_16.c', 'aot/aot_gen_17.c', 'aot/aot_gen_18.c', 'aot/aot_gen_19.c', 'aot/aot_gen_20.c', 'aot/aot_gen_21.c', 'aot/aot_gen_22.c', 'aot/aot_gen_23.c', 'aot/aot_gen_24.c', 'aot/aot_gen_25.c', 'aot/aot_gen_26.c', 'aot/aot_gen_27.c', 'aot/aot_gen_28.c', 'aot/aot_gen_29.c', 'aot/aot_gen_30.c', 'aot/aot_gen_31.c', 'aot/aot_gen_32.c', 'aot/aot_gen_33.c', 'aot/aot_gen_34.c', 'aot/aot_gen_35.c', 'aot/aot_gen_36.c', 'aot/aot_gen_37.c', 'aot/aot_gen_38.c', 'aot/aot_gen_39.c', 'aot/aot_gen_40.c', 'aot/aot_gen_41.c', 'aot/aot_gen_42.c', 'aot/aot_gen_43.c', 'aot/aot_gen_44.c', 'aot/aot_gen_45.c', 'aot/aot_gen_46.c', 'aot/aot_gen_47.c', 'aot/aot_gen_48.c', 'aot/aot_gen_49.c', 'aot/aot_gen_50.c', 'aot/aot_gen_51.c', 'aot/aot_gen_52.c', 'aot/aot_gen_53.c', 'aot/aot_gen_54.c', 'aot/aot_gen_55.c', 'aot/aot_gen_56.c', 'aot/aot_gen_57.c', 'aot/aot_gen_58.c', 'aot/aot_gen_59.c', 'aot/aot_gen_60.c', 'aot/aot_gen_61.c', 'aot/aot_gen_62.c', 'aot/aot_gen_63.c'))
++endif
