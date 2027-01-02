@@ -61,6 +61,15 @@ static uint8_t *host(uint32_t a, int size)
     return NULL;
 }
 
+static struct { uint32_t page; uint64_t rd, wr; } io_hist[4096];
+static void io_note(uint32_t a, int wr)
+{
+    uint32_t page = a >> 14; unsigned h = (page * 2654435761u) >> 20;
+    while (io_hist[h].page && io_hist[h].page != page) h = (h + 1) & 4095;
+    io_hist[h].page = page;
+    if (wr) io_hist[h].wr++; else io_hist[h].rd++;
+}
+
 uint32_t aot_ld_slow(CPUARMState *env, uint32_t a, int size)
 {
     if (aot_verify) {
@@ -86,6 +95,7 @@ uint32_t aot_ld_slow(CPUARMState *env, uint32_t a, int size)
     }
     {
         AddressSpace *as = env_cpu(env)->as;
+        io_note(a, 0);
         switch (size) {
         case 1: return address_space_ldub(as, a, MEMTXATTRS_UNSPECIFIED, NULL);
         case 2: return address_space_lduw_le(as, a, MEMTXATTRS_UNSPECIFIED, NULL);
@@ -107,6 +117,7 @@ void aot_st_slow(CPUARMState *env, uint32_t a, uint32_t v, int size)
     }
     {
         AddressSpace *as = env_cpu(env)->as;
+        if (a >= 0x80000u) io_note(a, 1);
         switch (size) {
         case 1: address_space_stb(as, a, v, MEMTXATTRS_UNSPECIFIED, NULL); break;
         case 2: address_space_stw_le(as, a, v, MEMTXATTRS_UNSPECIFIED, NULL); break;
@@ -135,6 +146,15 @@ static const AotFunc *lookup(uint32_t pc, unsigned *idx)
         }
     }
     return NULL;
+}
+
+static bool usable(const AotFunc *f, unsigned idx);
+int aot_icall(CPUARMState *env, uint32_t target)
+{
+    unsigned idx;
+    const AotFunc *f = lookup(target, &idx);
+    if (likely(f && f->entry == target && aot_ok[idx] == 1)) return f->fn(env);
+    return AOT_ST_OK;                 /* pc is at the target: the dispatcher takes over */
 }
 
 static bool usable(const AotFunc *f, unsigned idx)
@@ -369,6 +389,11 @@ static void stats(void)
         if (exc_n[e] > 100) fprintf(stderr, "  exception %d: %" PRIu64 " entries, %.1f us each, %.2f s total\n", e, exc_n[e], exc_ns[e] / 1e3 / exc_n[e], exc_ns[e] / 1e9);
     }
     fprintf(stderr, "  thread mode: %.2f s\n", exc_ns[0] / 1e9);
+    if (getenv("AOT_IO")) {
+        for (int i = 0; i < 4096; i++) {
+            if (io_hist[i].page) fprintf(stderr, "  io %08x: %" PRIu64 " reads %" PRIu64 " writes\n", io_hist[i].page << 14, io_hist[i].rd, io_hist[i].wr);
+        }
+    }
     fprintf(stderr, "AOT: %" PRIu64 " calls, %" PRIu64 " emulator fallbacks", n_calls, n_tcg);
     if (aot_verify || quota) {
         fprintf(stderr, "; checked blocks: %" PRIu64 " match, %" PRIu64 " MISMATCH, %" PRIu64 " not comparable, %" PRIu64 " lost",

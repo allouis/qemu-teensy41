@@ -6,9 +6,28 @@
 #ifndef AOT_RT_H
 #define AOT_RT_H
 
+#ifdef AOT_STANDALONE
+/* no emulator underneath: the runtime in sa/ provides the CPU state and devices */
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+#include <math.h>
+#define likely(x) __builtin_expect(!!(x), 1)
+#define unlikely(x) __builtin_expect(!!(x), 0)
+typedef struct CPUARMState {
+    uint32_t regs[16];
+    uint32_t NF, ZF, CF, VF, QF, GE;
+    uint32_t thumb, condexec_bits;
+    uint32_t s[32];
+    uint32_t fpnzcv, fpscr;             /* fpscr without the NZCV bits */
+    uint32_t exclusive_addr, exclusive_val;
+    uint32_t primask, basepri, faultmask, control;
+} CPUARMState;
+#else
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include <math.h>
+#endif
 
 enum { AOT_ST_OK = 0, AOT_ST_TCG = 1, AOT_ST_MISS = 2 };
 
@@ -18,6 +37,7 @@ typedef struct AotFunc {
     const AotRange *ranges;
     unsigned nranges;
     uint32_t crc;
+    uint32_t entry;
 } AotFunc;
 typedef struct { uint32_t base; uint32_t n; const uint16_t *idx; } AotMap;
 
@@ -29,7 +49,11 @@ extern const unsigned aot_nmaps;
 /* direct-mapped memory: limits are zero while checking against the emulator */
 extern uint8_t *aot_ram0, *aot_ram1, *aot_itcm, *aot_flash;
 extern uint32_t aot_ram0_lim, aot_ram1_lim, aot_itcm_lim, aot_flash_lim;
+#ifdef AOT_STANDALONE
+#define aot_verify 0
+#else
 extern int aot_verify, aot_count;
+#endif
 
 uint32_t aot_ld_slow(CPUARMState *env, uint32_t a, int size);
 void aot_st_slow(CPUARMState *env, uint32_t a, uint32_t v, int size);
@@ -76,18 +100,52 @@ AOT_ST(aot_st32, uint32_t, 4)
 AOT_ST(aot_st16, uint16_t, 2)
 AOT_ST(aot_st8, uint8_t, 1)
 
+#define AOT_SP (env->regs[13])         /* always live, so an interrupt can be taken anywhere */
+int aot_icall(CPUARMState *env, uint32_t target);
+
+#ifdef AOT_STANDALONE
+#define AOT_S(env, k) ((env)->s[k])
+#define AOT_FPNZCV_GET(env) ((env)->fpnzcv)
+#define AOT_FPNZCV_SET(env, v) ((env)->fpnzcv = (v))
+extern int aot_budget;
+void aot_service(CPUARMState *env);
+void aot_untranslated(CPUARMState *env, uint32_t pc) __attribute__((noreturn));
+void aot_cps(CPUARMState *env, int disable, int fault);
+uint32_t aot_mrs(CPUARMState *env, int sysm);
+void aot_msr(CPUARMState *env, int sysm, uint32_t v);
+void aot_wfi(CPUARMState *env);
+uint32_t aot_vmrs(CPUARMState *env, uint32_t fpnzcv);
+uint32_t aot_vmsr(CPUARMState *env, uint32_t v);
+#define AOT_POLL() do { if (unlikely(--aot_budget <= 0)) aot_service(env); } while (0)
+#define AOT_TCG(a) aot_untranslated(env, a)
+#define AOT_TCG_IT(a, it) aot_untranslated(env, a)
+#define AOT_TCG_SELF(a) aot_untranslated(env, a)
+#define AOT_JUMP(a, label) goto label
+#define AOT_BACK(a, label) do { AOT_POLL(); goto label; } while (0)
+#define AOT_I(n) do { } while (0)
+#define AOT_FP_ACCESS(a, it) do { } while (0)
+#define AOT_SYS(a, stmt) do { stmt; } while (0)
+/* an exception return value in pc ends the handler: hand it to whoever started it */
+#define AOT_TARGET(t, a) do { if (unlikely(!((t) & 1))) aot_untranslated(env, a); \
+                              if (unlikely((t) >= 0xf0000000u)) AOT_LEAVE(t); } while (0)
+#else
 /* S registers overlay the emulator's D registers (little-endian host) */
 #define AOT_S(env, k) (((uint32_t *)&(env)->vfp.zregs[(k) >> 2].d[((k) >> 1) & 1])[(k) & 1])
 #define AOT_FPNZCV_GET(env) ((uint32_t)((env)->vfp.fpsr >> 28) & 0xf)
 #define AOT_FPNZCV_SET(env, v) ((env)->vfp.fpsr = ((env)->vfp.fpsr & ~0xf0000000ull) | ((uint64_t)(v) << 28))
+#define AOT_SYS(a, stmt) AOT_TCG_SELF(a)
+#define AOT_TARGET(t, a) do { if (unlikely(!((t) & 1) || (t) >= 0xf0000000u)) AOT_TCG_SELF(a); } while (0)
+#endif
 
 #define AOT_LEAVE(a) do { npc = (a); goto out; } while (0)
+#ifndef AOT_STANDALONE
 #define AOT_TCG(a) do { npc = (a); st = AOT_ST_TCG; goto out; } while (0)
 #define AOT_TCG_IT(a, it) do { env->condexec_bits = (it); AOT_TCG(a); } while (0)
 #define AOT_TCG_SELF(a) do { aot_count--; AOT_TCG(a); } while (0)
 #define AOT_JUMP(a, label) do { if (unlikely(aot_verify)) AOT_LEAVE(a); goto label; } while (0)
 #define AOT_EXIT_REQ(env) ((int32_t)qatomic_read(&env_cpu(env)->neg.icount_decr.u32) < 0)
 #define AOT_BACK(a, label) do { if (unlikely(aot_verify | AOT_EXIT_REQ(env))) AOT_LEAVE(a); goto label; } while (0)
+#endif
 #define AOT_BLOCK() do { } while (0)
 /* direct call: the callee comes back with pc at our return address, or something else happened */
 extern uint8_t *aot_ok;
@@ -101,13 +159,22 @@ extern uint8_t *aot_ok;
     if (unlikely(aot_verify | (aot_ok[idx] != 1))) AOT_LEAVE(target);       \
     AOT_SAVE(); env->regs[15] = (target); return fn(env);                   \
 } while (0)
+/* indirect call: through the lookup table when the target is a known function entry */
+#define AOT_CALLR(target, ret) do {                                         \
+    if (unlikely(aot_verify)) AOT_LEAVE(target);                            \
+    AOT_SAVE(); env->regs[15] = (target); st = aot_icall(env, (target));    \
+    if (unlikely(st != AOT_ST_OK || env->regs[15] != (ret))) return st;     \
+    AOT_LOAD();                                                             \
+} while (0)
 #define AOT_NOCALL(fn, idx, target, ret) AOT_LEAVE(target)
 #define AOT_NOTAIL(fn, idx, target) AOT_LEAVE(target)
+#ifndef AOT_STANDALONE
 #define AOT_I(n) do { if (unlikely(aot_verify)) aot_count += (n); } while (0)
 /* FP may be used directly only once the emulator has set up the FP context */
 #define AOT_FP_READY(env) (((env)->v7m.control[M_REG_S] & 4) && !((env)->v7m.fpccr[0] & 1) && \
                            (((env)->vfp.fpcr & 0x07c00000u) == 0 || ((env)->vfp.fpcr & 0x07c00000u) == 0x03000000u))
 #define AOT_FP_ACCESS(a, it) do { if (unlikely(!AOT_FP_READY(env)) && aot_fp_slow(env)) AOT_TCG_IT(a, it); } while (0)
+#endif
 
 static inline float aot_f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 static inline uint32_t aot_u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }

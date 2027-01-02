@@ -49,7 +49,7 @@ def base_mn(i):
         if head[-2:] in CCS and len(head) > 2: m = head[:-2] + dot + tail
     return m
 
-def is_it(m): return m.startswith('it') and len(m) <= 4 and set(m) <= set('ite')
+def is_it(m): return m.startswith('it') and len(m) <= 5 and set(m) <= set('ite')
 
 class Decoder:
     def __init__(self, img): self.img = img; self.cache = {}
@@ -159,7 +159,7 @@ class Unsupported(Exception): pass
 
 def rn(reg):
     if ARM_REG_R0 <= reg <= ARM_REG_R12: return 'r%d' % (reg - ARM_REG_R0)
-    if reg == ARM_REG_SP: return 'r13'
+    if reg == ARM_REG_SP: return 'AOT_SP'
     if reg == ARM_REG_LR: return 'r14'
     raise Unsupported('reg %d' % reg)
 
@@ -172,7 +172,7 @@ def dreg(reg):
 
 class Lifter:
     def __init__(self, img):
-        self.img = img; self.ranges = []; self.uses_fp = False; self.dec = Decoder(img)
+        self.img = img; self.ranges = []; self.uses_fp = False; self.dec = Decoder(img); self.stops = frozenset()
 
     def R(self, i, reg):
         if reg == ARM_REG_PC: return '0x%xu' % ((i.address + 4) & 0xffffffff)
@@ -385,7 +385,27 @@ class Lifter:
         if m == 'rbit': A('%s = aot_rbit(%s);' % (dst(ops[0]), rn(ops[1].reg))); return out
         if m == 'rev': A('%s = __builtin_bswap32(%s);' % (dst(ops[0]), rn(ops[1].reg))); return out
         if m in ('cpsid', 'cpsie'):
-            raise Unsupported('cps')
+            if i.op_str.strip() not in ('i', 'f'): raise Unsupported('cps')
+            A('AOT_SYS(0x%xu, aot_cps(env, %d, %d));' % (i.address, m == 'cpsid', i.op_str.strip() == 'f')); return out
+        if m in ('mrs', 'msr'):
+            SYSM = {'apsr': 0, 'ipsr': 5, 'msp': 8, 'psp': 9, 'primask': 16, 'basepri': 17, 'basepri_max': 18, 'faultmask': 19, 'control': 20}
+            a, b = [x.strip() for x in i.op_str.split(',')]
+            name = (b if m == 'mrs' else a).lower()
+            if name not in SYSM or name == 'apsr': raise Unsupported('sysreg ' + name)
+            if m == 'mrs': A('AOT_SYS(0x%xu, %s = aot_mrs(env, %d));' % (i.address, dst(ops[0]), SYSM[name]))
+            else: A('AOT_SYS(0x%xu, aot_msr(env, %d, %s));' % (i.address, SYSM[name], rn(ops[-1].reg)))
+            return out
+        if m == 'wfi':
+            A('AOT_SYS(0x%xu, aot_wfi(env));' % i.address); return out
+        if m in ('usat', 'ssat'):
+            d = dst(ops[0]); n = ops[1].imm; v, _ = self.shifted(i, ops[2])
+            if m == 'usat': A('const int32_t x = (int32_t)(%s); const int32_t hi = (int32_t)0x%xu; uint32_t res = (uint32_t)x; if (x < 0) { res = 0; env->QF = 1; } else if (x > hi) { res = (uint32_t)hi; env->QF = 1; } %s = res;' % (v, (1 << n) - 1 if n < 32 else 0x7fffffff, d))
+            else: A('const int32_t x = (int32_t)(%s); const int32_t hi = (int32_t)0x%xu; uint32_t res = (uint32_t)x; if (x < -hi - 1) { res = (uint32_t)(-hi - 1); env->QF = 1; } else if (x > hi) { res = (uint32_t)hi; env->QF = 1; } %s = res;' % (v, (1 << (n - 1)) - 1, d))
+            return out
+        if m == 'uadd8':
+            d = dst(ops[0]); A('const uint32_t a = %s, b = %s; uint32_t res = 0, ge = 0; for (int k = 0; k < 4; k++) { const uint32_t t = ((a >> (8 * k)) & 0xff) + ((b >> (8 * k)) & 0xff); res |= (t & 0xff) << (8 * k); ge |= (t >> 8) << k; } env->GE = ge; %s = res;' % (rn(ops[1].reg), rn(ops[2].reg), d)); return out
+        if m == 'sel':
+            d = dst(ops[0]); A('const uint32_t a = %s, b = %s; uint32_t mask = 0; for (int k = 0; k < 4; k++) { if (env->GE & (1u << k)) mask |= 0xffu << (8 * k); } %s = (a & mask) | (b & ~mask);' % (rn(ops[1].reg), rn(ops[2].reg), d)); return out
         # ---- loads and stores
         LD = {'ldr': ('aot_ld32', ''), 'ldrb': ('aot_ld8', ''), 'ldrh': ('aot_ld16', ''),
               'ldrsb': ('aot_ld8', '(uint32_t)(int32_t)(int8_t)'), 'ldrsh': ('aot_ld16', '(uint32_t)(int32_t)(int16_t)')}
@@ -432,7 +452,7 @@ class Lifter:
                 A('aot_st32(env, ea, v0); aot_st32(env, ea + 4, v1);')
             return out
         if m in ('push', 'stmdb', 'stm', 'stmia'):
-            if m == 'push': base = 'r13'; regs = ops; wb = True
+            if m == 'push': base = 'AOT_SP'; regs = ops; wb = True
             else: base = rn(ops[0].reg); regs = ops[1:]; wb = i.writeback
             names = [rn(o.reg) for o in regs]; n = len(names)
             dec = m in ('push', 'stmdb')
@@ -441,13 +461,13 @@ class Lifter:
             if wb: A('%s = ea%s;' % (base, '' if dec else ' + %d' % (4 * n)))
             return out
         if m in ('pop', 'ldm', 'ldmia'):
-            if m == 'pop': base = 'r13'; regs = ops; wb = True
+            if m == 'pop': base = 'AOT_SP'; regs = ops; wb = True
             else: base = rn(ops[0].reg); regs = ops[1:]; wb = i.writeback
             n = len(regs); A('const uint32_t ea = %s;' % base)
             haspc = regs[-1].reg == ARM_REG_PC
             if haspc:
                 A('const uint32_t t = aot_ld32(env, ea + %d);' % (4 * (n - 1)))
-                A('if (unlikely(!(t & 1) || t >= 0xf0000000u)) AOT_TCG_SELF(0x%xu);' % i.address)
+                A('AOT_TARGET(t, 0x%xu);' % i.address)
             loads = []
             for k, o in enumerate(regs):
                 if o.reg == ARM_REG_PC: continue
@@ -515,6 +535,11 @@ class Lifter:
             a = get(ops[0])
             b = ('0.0' if dbl else '0.0f') if ops[1].type != ARM_OP_REG else get(ops[1])
             A('fpnzcv = aot_fcmp%s(%s, %s);' % ('d' if dbl else 'f', a, b)); return out
+        if op in ('vmrs', 'vmsr') and 'fpscr' in i.op_str.lower() and 'apsr' not in i.op_str.lower():
+            r = rn([o for o in ops if o.type == ARM_OP_REG and (ARM_REG_R0 <= o.reg <= ARM_REG_R12)][0].reg)
+            if op == 'vmrs': A('AOT_SYS(0x%xu, %s = aot_vmrs(env, fpnzcv));' % (i.address, r))
+            else: A('AOT_SYS(0x%xu, fpnzcv = aot_vmsr(env, %s));' % (i.address, r))
+            return out
         if op == 'vmrs':
             if 'apsr_nzcv' not in i.op_str.lower(): raise Unsupported('vmrs')
             A('fn = (fpnzcv & 8) << 28; fz = !(fpnzcv & 4); fc = (fpnzcv >> 1) & 1; fv = (fpnzcv & 1) << 31;'); return out
@@ -581,7 +606,7 @@ class Lifter:
                 else: A('aot_st32(env, %s, s%d);' % (ea, S(r)))
             return out
         if op in ('vpush', 'vpop', 'vldmia', 'vstmia', 'vldmdb', 'vstmdb'):
-            if op in ('vpush', 'vpop'): base = 'r13'; regs = ops; wb = True
+            if op in ('vpush', 'vpop'): base = 'AOT_SP'; regs = ops; wb = True
             else: base = rn(ops[0].reg); regs = ops[1:]; wb = i.writeback
             idx = []
             for o in regs:
@@ -652,23 +677,27 @@ class Lifter:
                     if m in ('bx', 'blx'):
                         if ops[0].type != ARM_OP_REG: raise Unsupported('blx imm')
                         t = self.R(i, ops[0].reg)
-                        s = '{ const uint32_t t = %s; if (unlikely(!(t & 1) || t >= 0xf0000000u)) AOT_TCG_SELF(0x%xu); %sAOT_LEAVE(t & ~1u); }' % (
-                            t, i.address, 'r14 = 0x%xu; ' % (nxt | 1) if m == 'blx' else '')
-                        lines.append('if (%s) %s' % (CC[i.cc], s) if cond else s)
-                        if cond: lines.append(jump(i.address, nxt))
+                        if m == 'blx':
+                            s = '{ const uint32_t t = %s; AOT_TARGET(t, 0x%xu); r14 = 0x%xu; AOT_CALLR(t & ~1u, 0x%xu); }' % (t, i.address, nxt | 1, nxt)
+                            lines.append('if (%s) %s' % (CC[i.cc], s) if cond else s)
+                            lines.append(jump(i.address, nxt) if nxt in f.blocks else 'AOT_LEAVE(0x%xu);' % nxt)
+                        else:
+                            s = '{ const uint32_t t = %s; AOT_TARGET(t, 0x%xu); AOT_LEAVE(t & ~1u); }' % (t, i.address)
+                            lines.append('if (%s) %s' % (CC[i.cc], s) if cond else s)
+                            if cond: lines.append(jump(i.address, nxt))
                         done = True; break
                     if m == 'ldr' and ops[0].type == ARM_OP_REG and ops[0].reg == ARM_REG_PC and (len(ops) == 2 and not i.writeback or len(ops) == 3 and ops[2].type == ARM_OP_IMM):
                         mo = ops[1]
                         if len(ops) == 3:
                             b = rn(mo.mem.base)
-                            code = '{ const uint32_t t = aot_ld32(env, %s); if (unlikely(!(t & 1) || t >= 0xf0000000u)) AOT_TCG_SELF(0x%xu); %s += 0x%xu; AOT_LEAVE(t & ~1u); }' % (b, i.address, b, ops[2].imm & 0xffffffff)
+                            code = '{ const uint32_t t = aot_ld32(env, %s); AOT_TARGET(t, 0x%xu); %s += 0x%xu; AOT_LEAVE(t & ~1u); }' % (b, i.address, b, ops[2].imm & 0xffffffff)
                         elif mo.mem.base == ARM_REG_PC and mo.mem.index == 0:      # long-branch veneer
                             t = self.const_at((((i.address + 4) & ~3) + mo.mem.disp) & 0xffffffff, 4)
                             if not t & 1: raise Unsupported('arm target')
                             code = 'AOT_LEAVE(0x%xu);' % (t & ~1)
                         else:
                             ea, _ = self.addr(i, mo)
-                            code = '{ const uint32_t t = aot_ld32(env, %s); if (unlikely(!(t & 1) || t >= 0xf0000000u)) AOT_TCG_SELF(0x%xu); AOT_LEAVE(t & ~1u); }' % (ea, i.address)
+                            code = '{ const uint32_t t = aot_ld32(env, %s); AOT_TARGET(t, 0x%xu); AOT_LEAVE(t & ~1u); }' % (ea, i.address)
                         lines.append('if (%s) %s' % (CC[i.cc], code) if cond else code)
                         if cond: lines.append(jump(i.address, nxt))
                         stats['ok'] += 1; done = True; break
@@ -689,6 +718,11 @@ class Lifter:
                     code = ' '.join(st)
                     lines.append(('if (%s) { %s }' % (CC[i.cc], code) if cond else '{ %s }' % code) + ' /* %x %s %s */' % (i.address, i.mnemonic, i.op_str))
                     stats['ok'] += 1
+                    if 'AOT_SYS(' in code and not i.in_it and not i.its and not hasattr(i, 'succ') and nxt not in f.blocks and nxt not in self.stops:
+                        # own block, so execution can resume right after it
+                        lines.append('AOT_JUMP(0x%xu, L_%08x);' % (nxt, nxt))
+                        body.append((a, lines)); a = nxt; lines = []; fp_checked = False
+                        continue
                     if hasattr(i, 'succ'):        # pop {pc} and the like
                         if cond: lines.append(jump(i.address, nxt))
                         done = True; break
@@ -696,7 +730,7 @@ class Lifter:
                     stats['tcg:' + m] += 1
                     del lines[mark:]
                     lines.append('AOT_TCG_IT(0x%xu, 0x%x); /* %s %s: %s */' % (i.address - 2 * i.its, 0 if i.its else i.itstate, i.mnemonic, i.op_str, e))
-                    if hasattr(i, 'succ') or i.in_it or nxt in f.blocks: done = True; break
+                    if hasattr(i, 'succ') or i.in_it or nxt in f.blocks or nxt in self.stops: done = True; break
                     # resume translated code right after the instruction the emulator runs
                     body.append((a, lines)); a = nxt; lines = []; fp_checked = False
             if not done: lines.append('AOT_TCG(0x%xu);' % (blk[-1].address + blk[-1].size))
@@ -725,7 +759,7 @@ def main():
     for b, d in segs:
         for o in range(0, len(d) - 3, 4):
             v = struct.unpack_from('<I', d, o)[0]
-            if v & 1 and v > 0x100 and img.seg(v - 1): cand.add(v - 1)
+            if v & 1 and v > 0x20 and img.seg(v - 1): cand.add(v - 1)
     work = sorted(cand); seen = set(); funcs = {}
     while work:
         e = work.pop()
@@ -747,7 +781,7 @@ def main():
     outs = [io.StringIO() for k in range(a.files)]
     for o in outs: o.write('/* Generated by lift.py. Do not edit. */\n#include "aot_rt.h"\n#include "aot_decl.h"\n\n')
     size = [0] * a.files; order = sorted(funcs); per = len(order) // a.files + 1
-    lifted = {}
+    lifted = {}; lf.stops = stops
     for e in sorted(funcs):
         body, stats = lf.function(funcs[e]); total.update(stats)
         if stats['ok']: lifted[e] = (body, list(lf.ranges))
@@ -782,8 +816,9 @@ def main():
             for l in lines: o.write('    ' + l + '\n')
             size[k] += len(lines)
             owner.setdefault(ba, idx)
+        owner[e] = idx                 # a function's own entry always maps to it
         o.write('out:\n    AOT_SAVE();\n    env->regs[15] = npc;\n    return st;\n}\n#undef AOT_SAVE\n#undef AOT_LOAD\n')
-        o.write('const AotFunc %s_desc = { %s, %s_rg, %d, 0x%xu };\n\n' % (name, name, name, len(rg), crc))
+        o.write('const AotFunc %s_desc = { %s, %s_rg, %d, 0x%xu, 0x%xu };\n\n' % (name, name, name, len(rg), crc, e))
         table.append(name)
     changed = 0
     for k, o in enumerate(outs):
