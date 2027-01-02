@@ -204,11 +204,8 @@ static bool load_hex(const char *path)
 
 static void report(int sig)
 {
-    static const int show[] = { 15, 16, 86, 129 };
-    fprintf(stderr, "\nlast pc %08x lr %08x sp %08x r0-r3 %08x %08x %08x %08x primask %d\n", cpu.regs[15], cpu.regs[14], cpu.regs[13],
-            cpu.regs[0], cpu.regs[1], cpu.regs[2], cpu.regs[3], cpu.primask);
-    for (unsigned i = 0; i < ARRAY_SIZE(show); i++) {
-        int n = show[i];
+    fprintf(stderr, "\n");
+    for (int n = 0; n < 176; n++) {
         if (sa_exc_count[n]) fprintf(stderr, "exception %d: %" PRIu64 " entries, %.1f us each\n", n, sa_exc_count[n], sa_exc_ns[n] / 1e3 / sa_exc_count[n]);
     }
     exit(0);

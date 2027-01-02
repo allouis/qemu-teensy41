@@ -183,7 +183,7 @@ static int64_t host_mono(void)
  * drops or pads samples. The guest simply runs a little behind the host
  * instead, and whoever plays the audio absorbs that in its buffer.
  */
-#define CLK_MAX_STEP_NS 2000000
+#define CLK_MAX_STEP_NS 100000     /* normal gaps between clock reads are a few microseconds */
 static int64_t clk_last_host;
 static int64_t virt_now(void)
 {
