@@ -28,3 +28,11 @@ firmware: do not publish them.
 audio arrive through callbacks, serial input is queued from any thread.
 Link `firmware-lib.o` (built next to the `firmware` program) and leave out
 `main.o`.
+
+## Idle sleep
+
+Microcontroller firmware usually spins in its main loop instead of
+waiting. Give `lift.py --idle-point <address>` the address that loop passes
+once per turn; the runtime then sleeps until the next event after a turn in
+which nothing happened. Exiting the command-line program prints how much of
+the time was slept.

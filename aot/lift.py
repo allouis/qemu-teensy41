@@ -750,7 +750,10 @@ def main():
     ap.add_argument('-o', required=True); ap.add_argument('--ro', action='append', default=[])
     ap.add_argument('--files', type=int, default=8)
     ap.add_argument('--only', help='address range lo-hi of function entries to translate')
+    ap.add_argument('--idle-point', action='append', default=[], type=lambda x: int(x, 0),
+                    help='address the guest passes once per turn of its main loop; the standalone runtime may sleep there')
     a = ap.parse_args()
+    idle_points = set(a.idle_point)
     segs = []
     for s in a.ro:
         f, b = s.split('@'); segs.append((int(b, 0), open(f, 'rb').read()))
@@ -812,7 +815,7 @@ def main():
         for ba, _ in body: o.write('    case 0x%xu: goto L_%08x;\n' % (ba, ba))
         o.write('    default: return AOT_ST_MISS;\n    }\n')
         for ba, lines in body:
-            o.write('L_%08x: AOT_BLOCK();\n' % ba)
+            o.write('L_%08x: AOT_BLOCK();%s\n' % (ba, ' AOT_IDLE_POINT();' if ba in idle_points else ''))
             for l in lines: o.write('    ' + l + '\n')
             size[k] += len(lines)
             owner.setdefault(ba, idx)

@@ -162,11 +162,24 @@ MemTxResult address_space_write(AddressSpace *as, hwaddr addr, MemTxAttrs attrs,
 static QEMUTimer *timers;
 int64_t qshim_deadline = INT64_MAX;
 /*
- * Guest time follows the host's monotonic clock, at a rate that can be
- * trimmed (qshim_clock_set_rate) so that the guest can be locked to another
- * clock, such as a sound card's.
+ * Guest time follows the host's monotonic clock, with two refinements.
+ *
+ * Its rate can be trimmed (qshim_clock_set_rate), so the guest can be
+ * locked to another clock such as a sound card's.
+ *
+ * It never jumps. If this thread was held up (descheduled, blocked in a
+ * file write, overslept), delivering the missed time in one lump would
+ * make every timer come due at once, and the guest's audio path, which
+ * expects its clocks to tick in step, drops or pads samples. Instead the
+ * missed time is owed, and paid back by letting guest time run at up to
+ * CLK_CATCH_UP times normal speed, in steps of at most CLK_MAX_STEP_NS.
+ * Meanwhile the guest runs a little behind the host and whoever plays the
+ * audio absorbs that in its buffer.
  */
-static int64_t clk_host_base, clk_virt_base;
+#define CLK_MAX_STEP_NS 100000     /* normal gaps between clock reads are a few microseconds */
+#define CLK_CATCH_UP 2             /* leaves the guest enough host time to do its work per unit of guest time */
+#define CLK_MAX_DEBT_NS 200000000  /* further behind than this: give up and resynchronise */
+static int64_t clk_last_host, clk_virt, clk_debt;
 static double clk_rate = 1.0;
 static int clk_slow = 1;
 static int64_t host_mono(void)
@@ -175,36 +188,31 @@ static int64_t host_mono(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
-/*
- * Guest time must not jump. If this thread was held up (descheduled, or
- * blocked in a file write), the time it missed is left out of guest time
- * rather than delivered in one lump: a lump makes every timer fire at once,
- * and the guest's audio path, which expects its clocks to tick in step,
- * drops or pads samples. The guest simply runs a little behind the host
- * instead, and whoever plays the audio absorbs that in its buffer.
- */
-#define CLK_MAX_STEP_NS 100000     /* normal gaps between clock reads are a few microseconds */
-static int64_t clk_last_host;
 static int64_t virt_now(void)
 {
-    int64_t now = host_mono();
-    if (!clk_host_base) {
-        clk_host_base = now; clk_virt_base = 1;
+    int64_t now = host_mono(), dt, owed, step;
+    if (!clk_last_host) {
+        clk_last_host = now; clk_virt = 1;
         if (getenv("SA_TIMESCALE")) clk_slow = atoi(getenv("SA_TIMESCALE"));   /* n times slower, for testing */
-    } else if (now - clk_last_host > (int64_t)CLK_MAX_STEP_NS * clk_slow) {
-        clk_host_base += now - clk_last_host - (int64_t)CLK_MAX_STEP_NS * clk_slow;
     }
-    clk_last_host = now;
-    return clk_virt_base + (int64_t)((double)(now - clk_host_base) * clk_rate);
+    dt = now - clk_last_host; clk_last_host = now;
+    owed = (int64_t)((double)dt * clk_rate) + clk_debt;
+    step = MIN(owed, MIN(dt * CLK_CATCH_UP, (int64_t)CLK_MAX_STEP_NS * clk_slow));
+    clk_virt += step; clk_debt = owed - step;
+    if (clk_debt > (int64_t)CLK_MAX_DEBT_NS * clk_slow) clk_debt = 0;
+    return clk_virt;
 }
-/* after sleeping on purpose: that time did pass for the guest */
-void qshim_clock_slept(void) { clk_last_host = host_mono(); }
-void qshim_clock_set_rate(double rate)
+/* After sleeping on purpose: the intended time did pass for the guest; a long oversleep is owed. */
+void qshim_clock_slept(int64_t intended_ns)
 {
-    clk_virt_base = virt_now();              /* re-anchor so time stays continuous */
-    clk_host_base = host_mono();
-    clk_rate = rate;
+    int64_t now = host_mono(), dt = now - clk_last_host;
+    clk_last_host = now;
+    /* a sleep always overshoots a little; up to one ordinary step of that simply counts */
+    intended_ns = MIN(intended_ns * clk_slow + (int64_t)CLK_MAX_STEP_NS * clk_slow, dt);
+    clk_virt += (int64_t)((double)intended_ns * clk_rate);
+    clk_debt += (int64_t)((double)(dt - intended_ns) * clk_rate);
 }
+void qshim_clock_set_rate(double rate) { clk_rate = rate; }
 int64_t qemu_clock_get_ns(QEMUClockType type)
 {
     struct timespec ts;

@@ -147,6 +147,13 @@ uint32_t aot_vmsr(CPUARMState *env, uint32_t v);
 #define AOT_BACK(a, label) do { if (unlikely(aot_verify | AOT_EXIT_REQ(env))) AOT_LEAVE(a); goto label; } while (0)
 #endif
 #define AOT_BLOCK() do { } while (0)
+/* once per turn of the guest's main loop (lift.py --idle-point) */
+#ifdef AOT_STANDALONE
+void aot_idle_point(CPUARMState *env);
+#define AOT_IDLE_POINT() aot_idle_point(env)
+#else
+#define AOT_IDLE_POINT() do { } while (0)
+#endif
 /* direct call: the callee comes back with pc at our return address, or something else happened */
 extern uint8_t *aot_ok;
 #define AOT_CALL(fn, idx, target, ret) do {                                 \

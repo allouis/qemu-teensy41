@@ -11,4 +11,5 @@ uint32_t sa_unmapped_read(uint32_t addr, int size);
 void sa_unmapped_write(uint32_t addr, uint32_t val, int size);
 void sa_poll(void);
 extern uint64_t sa_exc_count[], sa_exc_ns[];
+extern uint64_t sa_wfi_count, sa_sleep_ns, sa_idle_turns, sa_idle_sleeps;      /* times the guest waited for an interrupt, and time slept */
 #endif

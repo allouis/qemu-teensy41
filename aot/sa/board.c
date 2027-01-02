@@ -204,7 +204,8 @@ static bool load_hex(const char *path)
 
 static void report(int sig)
 {
-    fprintf(stderr, "\n");
+    fprintf(stderr, "\nslept %.1f s of %.1f s: %" PRIu64 " waits for an interrupt, %" PRIu64 " idle main-loop turns of %" PRIu64 "\n",
+            sa_sleep_ns / 1e9, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, sa_wfi_count, sa_idle_sleeps, sa_idle_turns);
     for (int n = 0; n < 176; n++) {
         if (sa_exc_count[n]) fprintf(stderr, "exception %d: %" PRIu64 " entries, %.1f us each\n", n, sa_exc_count[n], sa_exc_ns[n] / 1e3 / sa_exc_count[n]);
     }

@@ -13,6 +13,9 @@
 #include "qshim.h"
 #include "sa.h"
 #include <time.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 uint8_t *aot_ram0, *aot_ram1, *aot_itcm, *aot_flash;
 uint32_t aot_ram0_lim, aot_ram1_lim, aot_itcm_lim, aot_flash_lim;
@@ -33,6 +36,7 @@ static int64_t next_poll;
 #define next_deadline qshim_deadline
 static struct IRQState irq_lines[160];
 uint64_t sa_exc_count[NEXC], sa_exc_ns[NEXC];
+static uint64_t exc_total;
 
 void aot_untranslated(CPUARMState *env, uint32_t pc)
 {
@@ -110,7 +114,7 @@ static void take(CPUARMState *env, int n)
         *env = saved;
         env->primask = pm; env->basepri = bp; env->faultmask = fm; env->fpscr = fpscr;
     }
-    sa_exc_count[n]++; sa_exc_ns[n] += now_ns() - t0;
+    sa_exc_count[n]++; sa_exc_ns[n] += now_ns() - t0; exc_total++;
 }
 
 void aot_service(CPUARMState *env)
@@ -124,15 +128,44 @@ void aot_service(CPUARMState *env)
     while ((n = pick(env)) != 0) take(env, n);
 }
 
+uint64_t sa_wfi_count, sa_sleep_ns;
+void aot_idle_point(CPUARMState *env);
 void aot_wfi(CPUARMState *env)
 {
+    sa_wfi_count++;
     for (;;) {
         int64_t now, until;
         aot_service(env);
         for (int n = 2; n < NEXC; n++) if (nv.pending[n] && nv.enabled[n]) return;
         now = now_ns(); until = MIN(next_deadline, MIN(next_poll, now + 1000000));
-        if (until > now) { struct timespec ts = { 0, until - now }; nanosleep(&ts, NULL); qshim_clock_slept(); }
+        if (until > now) { struct timespec ts = { 0, until - now }; nanosleep(&ts, NULL); qshim_clock_slept(until - now); sa_sleep_ns += until - now; }
     }
+}
+
+/*
+ * Firmware written for a microcontroller usually spins in its main loop
+ * instead of waiting. Where the translator was told the address that loop
+ * passes once per turn, a turn in which nothing happened (it was short and
+ * no interrupt was taken) is followed by a sleep until the next event.
+ */
+#define IDLE_TURN_NS 20000
+uint64_t sa_idle_turns, sa_idle_sleeps;
+void aot_idle_point(CPUARMState *env)
+{
+    static int64_t last; static uint64_t last_exc;
+    int64_t now = now_ns();
+    sa_idle_turns++;
+    if (now - last < IDLE_TURN_NS && exc_total == last_exc && !(env->primask & 1)) {
+        int64_t until = MIN(qshim_deadline, next_poll);
+        if (until > now) {
+            struct timespec ts = { 0, MIN(until - now, 1000000) };
+            nanosleep(&ts, NULL); qshim_clock_slept(ts.tv_nsec);
+            sa_sleep_ns += ts.tv_nsec; sa_idle_sleeps++;
+        }
+        aot_service(env);
+        now = now_ns();
+    }
+    last = now; last_exc = exc_total;
 }
 
 void aot_cps(CPUARMState *env, int disable, int fault)
@@ -379,6 +412,9 @@ void sa_cpu_init(CPUARMState *env, uint8_t *itcm, uint8_t *ram0, uint8_t *ram1, 
     aot_itcm = itcm; aot_ram0 = ram0; aot_ram1 = ram1; aot_flash = flash;
     aot_ram0_lim = aot_ram1_lim = aot_itcm_lim = 0x80000u - 3; aot_flash_lim = 0x800000u - 3;
     aot_ok = calloc(aot_nfuncs, 1);
+#ifdef __linux__
+    prctl(PR_SET_TIMERSLACK, 1);              /* short sleeps should end on time */
+#endif
     memset(env, 0, sizeof(*env));
     env->thumb = 1; env->ZF = 1; env->exclusive_addr = ~0u;
     for (int n = 0; n < 16; n++) nv.enabled[n] = 1;
